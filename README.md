@@ -7,7 +7,9 @@
 </p>
 
 <p align="center">
-[Project overview on GitHub Pages](https://venturaproject.github.io/fieldwork/) · [Architecture](doc/architecture.md) · [Run locally](#quick-start)
+  <a href="https://venturaproject.github.io/fieldwork/">Project overview on GitHub Pages</a>
+  · <a href="doc/architecture.md">Architecture</a>
+  · <a href="#quick-start">Run locally</a>
 </p>
 
 Fieldwork is a reference application for exploring offline operations and
