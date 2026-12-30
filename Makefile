@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f compose.yml
 
-.PHONY: help up down restart ps logs central-logs agent-logs test check fmt frontend-install frontend-build lint health faults test-sync-response-loss clean-data
+.PHONY: help up down restart ps logs central-logs agent-logs test check clippy fmt frontend-install frontend-build lint health faults test-sync-response-loss clean-data
 
 help: ## Show common commands
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-18s %s\n", $$1, $$2}'
@@ -32,6 +32,9 @@ test: ## Run Rust unit tests inside the central Rust container
 check: ## Check all Rust workspace packages inside the container
 	$(COMPOSE) run --rm --no-deps central cargo check --workspace
 
+clippy: ## Run Clippy across all Rust workspace targets
+	$(COMPOSE) run --rm --no-deps central sh -c 'rustup component add clippy && cargo clippy --workspace --all-targets -- -D warnings'
+
 fmt: ## Format Rust workspace inside the container
 	$(COMPOSE) run --rm --no-deps central sh -c 'rustup component add rustfmt && cargo fmt --all'
 
@@ -59,8 +62,8 @@ health: ## Check central and the three local agents
 faults: ## Start the development-only Toxiproxy container
 	$(COMPOSE) --profile faults up -d toxiproxy
 
-test-sync-response-loss: ## Run the isolated response-loss and agent-restart integration test
-	python3 scripts/test_sync_response_loss.py
+test-sync-response-loss: ## Test response-loss recovery and offline stock synchronization
+	cargo run -p fieldwork-integration-tests
 
 clean-data: ## Stop the demo and DELETE its database and branch volumes
 	$(COMPOSE) down -v

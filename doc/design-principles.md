@@ -11,8 +11,9 @@
   the same PostgreSQL transaction.
 - Delivery is at least once with deduplication by stable ID; it is not exactly
   once.
-- Each branch will have its own stock quota when stock is implemented. There is
-  no offline transfer or global availability promise.
+- Each branch has its own integer stock quota. Offline consumption uses the
+  branch's last-known quota snapshot. There are no transfers or global
+  availability promises.
 
 ## Verified limitations
 
@@ -23,16 +24,19 @@ listing. Notification delivery and read state are stored locally and are
 idempotent per event and user. Central tests cover per-agent credential
 handling. `make test-sync-response-loss` verifies a central commit with a lost
 receipt, an agent restart, and a retry that leaves one central effect. There is
-still no integration coverage under concurrent sequence conflicts. The schema
-stores outbox sequence numbers, but the domain does not yet enforce a complete
-ordering and conflict-resolution policy.
+also integration coverage for offline inventory consumption across an agent
+restart and quota reduction. There is still no integration coverage under
+concurrent sequence conflicts. The schema stores outbox sequence numbers, but
+the domain does not yet enforce a complete ordering and conflict-resolution
+policy.
 
 ## Planned evolution
 
 1. Define and test the outbox sequence-conflict policy.
 2. Extract domain and use cases from HTTP/SQL adapters.
 3. Instrument OpenTelemetry and Jaeger.
-4. Define and implement assigned stock and local concurrency rules, with tests.
+4. Add inventory catalog/quota management to the UI and broaden stock
+   concurrency tests.
 
 Do not introduce Kafka, Kubernetes, event sourcing, or full CQRS without a
 demonstrated need.

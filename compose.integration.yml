@@ -1,6 +1,7 @@
 services:
   central:
-    ports: !reset []
+    ports: !override
+      - "127.0.0.1:${FIELDWORK_TEST_CENTRAL_PORT:-18000}:8000"
     volumes:
       - integration-cargo-cache:/usr/local/cargo/registry
       - integration-target:/workspace/target

@@ -24,6 +24,23 @@ corresponding branch agent.
 Each agent issues a branch-specific `HttpOnly` cookie, and the frontend does not
 store session tokens. The user can switch between branch contexts authorized at
 login.
+
+## Branch inventory
+
+The **Stock** screen reads the active branch's catalog, quota, consumed amount,
+pending local consumption, and available quantity from that branch agent. It
+allows positive whole-unit consumption only up to the last-known locally
+available quota. The agent can refresh the central snapshot while online and
+falls back to its persisted snapshot while offline. Pending quantities remain
+visible and reduce local availability. If central lowers a quota below existing
+consumption, the UI labels the item as over quota; it does not hide or reverse
+the recorded consumption.
+
+Catalog creation and branch quota assignment are not currently exposed in the
+branch UI; they use the protected central inventory administration API described
+in [the HTTP contract](api.md#central-inventory-administration) and
+[operations guide](operations.md#initial-inventory-setup).
+
 The frontend is a demo tool, not a security boundary: identity and permissions
 are managed locally by each branch agent. Route screens live under `features/`,
 application composition and the shell live under `app/`, and reusable

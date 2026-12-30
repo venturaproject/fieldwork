@@ -7,6 +7,7 @@ import WorkOrdersPage from "@/features/work-orders/pages/work-orders-page";
 import SettingsPage from "@/features/settings/pages/settings-page";
 import AccessControlPage from "@/features/access-control/pages/access-control-page";
 import GlobalIdentitiesPage from "@/features/access-control/pages/global-identities-page";
+import InventoryPage from "@/features/inventory/pages/inventory-page";
 import { useLanguage } from "@/i18n/language";
 import { Button } from "@/shared/ui/button";
 import { useEnabledBranches } from "@/app/hooks/use-enabled-branches";
@@ -61,6 +62,11 @@ function WorkOrdersRoute() {
   return <WorkOrdersPage branch={branch} />;
 }
 
+function InventoryRoute() {
+  const { branch } = useAdminContext();
+  return <InventoryPage branch={branch} />;
+}
+
 function SyncRoute() {
   const { branch } = useAdminContext();
   return <SyncPage branch={branch} />;
@@ -82,6 +88,7 @@ export function AppRoutes() {
     <Route path="/admin" element={<SessionGate />}>
       <Route index element={<DashboardRoute />} />
       <Route path="work-orders" element={<WorkOrdersRoute />} />
+      <Route path="inventory" element={<InventoryRoute />} />
       <Route path="sync" element={<SyncRoute />} />
       <Route path="profile" element={<SettingsRoute />} />
       <Route path="account" element={<SettingsRoute />} />

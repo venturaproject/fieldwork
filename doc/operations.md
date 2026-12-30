@@ -57,13 +57,49 @@ deliberately removes the demo data.
 
 ## Response-loss integration test
 
-Run `make test-sync-response-loss` to start an isolated Compose project with
-PostgreSQL, the central API, Toxiproxy, and branch 1. The test allows the request
-to reach central and drops its downstream response after the central transaction
-commits. It restarts the agent while the operation is still pending, removes the
-toxic, retries synchronization, and verifies that the local operation is
-confirmed while PostgreSQL contains exactly one work order and receipt.
+Run `make test-sync-response-loss` to launch the Rust integration-test runner.
+The runner starts an isolated Compose project with PostgreSQL, the central API,
+Toxiproxy, and branch 1. It allows a work-order request to reach central and
+drops the response after the transaction commits. It restarts the agent while
+the operation is pending, removes the toxic, retries synchronization, and
+verifies that the local operation is confirmed while PostgreSQL contains
+exactly one work order and receipt.
 
-The test removes its isolated containers, network, and database volumes. It
-keeps dedicated Cargo registry and target volumes to make subsequent runs faster.
-This scenario does not test offline creation or concurrent sequence conflicts.
+The same isolated run also tests inventory: it caches a branch quota, blocks
+agent-to-central traffic, records consumption locally, restarts the agent,
+reduces the central quota, then reconnects and verifies that the consumption is
+preserved and marked over quota. The test removes its isolated containers,
+network, and database volumes. It keeps dedicated Cargo registry and target
+volumes to make subsequent runs faster. It does not test concurrent sequence
+conflicts.
+
+## Initial inventory setup
+
+Inventory is configured centrally; branch operators can view and consume their
+assigned stock from **Stock**. Use the central admin token from `.env` for
+catalog and quota changes (load `.env` into your shell first). Create a generic
+item:
+
+```sh
+set -a; . ./.env; set +a
+curl -X POST http://localhost:8000/api/v1/admin/inventory/items \
+  -H "x-fieldwork-admin-token: $FIELDWORK_CENTRAL_ADMIN_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"Filter A","unit":"units"}'
+```
+
+Use the returned item `id` to assign a non-negative integer quota to a branch:
+
+```sh
+curl -X PUT http://localhost:8000/api/v1/admin/inventory/quotas \
+  -H "x-fieldwork-admin-token: $FIELDWORK_CENTRAL_ADMIN_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"branch_id":"branch-1","item_id":"ITEM_UUID","quota":20}'
+```
+
+The agent refreshes the branch catalog from central when the Stock view is
+opened. It retains the latest snapshot locally for offline consumption. Local
+consumption and its outbox operation are committed together; central deduplicates
+by operation ID. If the quota was reduced while a branch was offline, already
+recorded consumption is retained, synced, and shown as over quota rather than
+rejected. There are no stock transfers between branches.

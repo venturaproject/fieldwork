@@ -267,6 +267,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/branches/register", post(register_branch))
         .route("/api/v1/sync/operations", post(receive_operation))
         .route("/api/v1/work-orders", get(list_work_orders))
+        .route("/api/v1/inventory", get(list_branch_inventory))
+        .route(
+            "/api/v1/admin/inventory/items",
+            get(list_inventory_items).post(create_inventory_item),
+        )
+        .route(
+            "/api/v1/admin/inventory/items/:id",
+            axum::routing::put(update_inventory_item).delete(delete_inventory_item),
+        )
+        .route(
+            "/api/v1/admin/inventory/quotas",
+            axum::routing::put(set_branch_inventory_quota),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await?;
@@ -454,13 +467,13 @@ async fn list_global_identities(
                 created_at,
             });
         }
-        if let (Some(branch_id), Some(roles)) = (branch_id, roles) {
-            if let Some(record) = identities.last_mut() {
-                record.memberships.push(IdentityMembershipInput {
-                    branch_id,
-                    roles: serde_json::from_value(roles).unwrap_or_default(),
-                });
-            }
+        if let (Some(branch_id), Some(roles)) = (branch_id, roles)
+            && let Some(record) = identities.last_mut()
+        {
+            record.memberships.push(IdentityMembershipInput {
+                branch_id,
+                roles: serde_json::from_value(roles).unwrap_or_default(),
+            });
         }
     }
     Ok(Json(identities))
@@ -1632,6 +1645,73 @@ async fn receive_operation(
         .await
         .map_err(internal)?;
         "applied"
+    } else if op.operation_type == "inventory.consumed" {
+        let consumption_id = op
+            .payload
+            .get("consumption_id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "missing or invalid consumption_id".into(),
+            ))?;
+        let item_id = op
+            .payload
+            .get("item_id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "missing or invalid item_id".into(),
+            ))?;
+        let quantity = op
+            .payload
+            .get("quantity")
+            .and_then(|v| v.as_i64())
+            .filter(|quantity| *quantity > 0)
+            .ok_or((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "quantity must be a positive integer".into(),
+            ))?;
+        let item_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inventory_items WHERE id = $1)")
+                .bind(item_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
+        if !item_exists {
+            sqlx::query(
+                "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,'rejected',$6)",
+            ).bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind("inventory item is unavailable")
+             .execute(&mut *tx).await.map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+            return Ok(Json(Receipt {
+                operation_id: op.operation_id,
+                outcome: "rejected",
+                detail: "inventory item is unavailable".into(),
+            }));
+        }
+        let quota: i64 = sqlx::query_scalar(
+            "SELECT quota FROM branch_inventory_quotas WHERE branch_id = $1 AND item_id = $2",
+        )
+        .bind(&authenticated_branch)
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .unwrap_or(0);
+        let consumed: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM inventory_consumptions WHERE branch_id = $1 AND item_id = $2",
+        ).bind(&authenticated_branch).bind(item_id).fetch_one(&mut *tx).await.map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO inventory_consumptions (id, branch_id, item_id, quantity, source_sequence) VALUES ($1,$2,$3,$4,$5)",
+        ).bind(consumption_id).bind(&authenticated_branch).bind(item_id).bind(quantity).bind(op.sequence)
+         .execute(&mut *tx).await.map_err(internal)?;
+        if consumed.saturating_add(quantity) > quota {
+            "applied_over_quota"
+        } else {
+            "applied"
+        }
     } else {
         sqlx::query(
             "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,'rejected',$6)",
@@ -1648,14 +1728,168 @@ async fn receive_operation(
     sqlx::query(
         "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)",
     )
-    .bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind(outcome).bind("applied")
+    .bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind("accepted").bind(outcome)
     .execute(&mut *tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(Receipt {
         operation_id: op.operation_id,
         outcome: "accepted",
-        detail: "applied".into(),
+        detail: outcome.into(),
     }))
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct InventoryItemRow {
+    id: Uuid,
+    name: String,
+    unit: String,
+    active: bool,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct BranchInventoryRow {
+    id: Uuid,
+    name: String,
+    unit: String,
+    quota: i64,
+    consumed: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct InventoryItemInput {
+    name: String,
+    unit: String,
+    active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InventoryQuotaInput {
+    branch_id: String,
+    item_id: Uuid,
+    quota: i64,
+}
+
+async fn list_inventory_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<InventoryItemRow>>, (StatusCode, String)> {
+    require_admin_token(&state, &headers)?;
+    let rows = sqlx::query_as::<_, InventoryItemRow>(
+        "SELECT id, name, unit, active FROM inventory_items ORDER BY name",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal)?;
+    Ok(Json(rows))
+}
+
+async fn create_inventory_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<InventoryItemInput>,
+) -> Result<(StatusCode, Json<InventoryItemRow>), (StatusCode, String)> {
+    require_admin_token(&state, &headers)?;
+    let name = input.name.trim();
+    let unit = input.unit.trim();
+    if name.is_empty() || name.len() > 120 || unit.is_empty() || unit.len() > 40 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name must be 1-120 characters and unit 1-40 characters".into(),
+        ));
+    }
+    let item = sqlx::query_as::<_, InventoryItemRow>(
+        "INSERT INTO inventory_items (id, name, unit, active) VALUES ($1,$2,$3,TRUE) RETURNING id, name, unit, active",
+    ).bind(Uuid::new_v4()).bind(name).bind(unit).fetch_one(&state.db).await.map_err(internal)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn update_inventory_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(input): Json<InventoryItemInput>,
+) -> Result<Json<InventoryItemRow>, (StatusCode, String)> {
+    require_admin_token(&state, &headers)?;
+    let name = input.name.trim();
+    let unit = input.unit.trim();
+    if name.is_empty() || name.len() > 120 || unit.is_empty() || unit.len() > 40 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name must be 1-120 characters and unit 1-40 characters".into(),
+        ));
+    }
+    let item = sqlx::query_as::<_, InventoryItemRow>(
+        "UPDATE inventory_items SET name = $2, unit = $3, active = COALESCE($4, active) WHERE id = $1 RETURNING id, name, unit, active",
+    ).bind(id).bind(name).bind(unit).bind(input.active).fetch_optional(&state.db).await.map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "inventory item not found".into()))?;
+    Ok(Json(item))
+}
+
+async fn delete_inventory_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin_token(&state, &headers)?;
+    let result = sqlx::query("UPDATE inventory_items SET active = FALSE WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(internal)?;
+    if result.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "inventory item not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_branch_inventory_quota(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<InventoryQuotaInput>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin_token(&state, &headers)?;
+    if input.quota < 0 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "quota must be non-negative".into(),
+        ));
+    }
+    let item_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM inventory_items WHERE id = $1 AND active = TRUE)",
+    )
+    .bind(input.item_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(internal)?;
+    if !item_exists {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "active inventory item not found".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO branch_inventory_quotas (branch_id, item_id, quota) VALUES ($1,$2,$3) ON CONFLICT (branch_id,item_id) DO UPDATE SET quota = EXCLUDED.quota",
+    ).bind(input.branch_id).bind(input.item_id).bind(input.quota).execute(&state.db).await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_branch_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BranchInventoryRow>>, (StatusCode, String)> {
+    let branch_id = require_agent_token(&state, &headers)?;
+    let rows = sqlx::query_as::<_, BranchInventoryRow>(
+        "SELECT i.id, i.name, i.unit, q.quota, COALESCE(SUM(c.quantity), 0)::BIGINT AS consumed
+         FROM branch_inventory_quotas q
+         JOIN inventory_items i ON i.id = q.item_id AND i.active = TRUE
+         LEFT JOIN inventory_consumptions c ON c.item_id = i.id AND c.branch_id = q.branch_id
+         WHERE q.branch_id = $1 GROUP BY i.id, i.name, i.unit, q.quota ORDER BY i.name",
+    )
+    .bind(branch_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal)?;
+    Ok(Json(rows))
 }
 
 #[derive(Serialize)]

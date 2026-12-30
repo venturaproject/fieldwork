@@ -25,15 +25,17 @@ for local diagnostics.
 The application runs as one central service and one instance of the agent
 binary per branch. Agents do not communicate with one another. The normal demo
 connects agents directly to central. The isolated integration Compose override
-routes branch 1 through Toxiproxy for the response-loss test.
+routes branch 1 through Toxiproxy for response-loss and offline-inventory tests.
 
 ## Data ownership
 
-The central service owns accepted operations and the central work-order
-projection. Each branch owns its local writes and outbox until it receives a
-persisted confirmation from the central service. Agent registration and
-synchronization use a per-agent credential; the central service derives the
-authenticated branch from that credential and checks it against `branch_id`.
+The central service owns the generic inventory catalog, branch quotas, accepted
+operations, and central work-order/inventory projections. Each branch owns local
+writes and its durable outbox until it receives a persisted confirmation. The
+agent also keeps a local inventory snapshot so consumption can continue without
+central connectivity. Agent registration, inventory reads, and operation sync
+use a per-agent credential; central derives the branch from that credential and
+checks it against `branch_id`.
 
 ## Dependency direction
 
@@ -45,8 +47,8 @@ Axum / SQLx / HTTP adapters → use cases → domain
 
 The initial cut keeps binaries small, but SQL queries and synchronization
 coordination still live in transport modules. Domain/use-case extraction and
-ports will be done alongside contract tests, before stock rules are introduced.
-The code does not yet claim to enforce this separation.
+ports will be done alongside contract tests. The code does not yet claim to
+enforce this separation.
 
 ## Flow and guarantee
 
@@ -62,3 +64,18 @@ may resend; the operation primary key prevents applying the receipt twice. This
 is not exactly-once delivery. `make test-sync-response-loss` verifies this
 behavior across an agent restart. Sequence conflicts and business rejections
 still need a more complete contract and integration tests.
+
+## Inventory flow
+
+1. Central administrators create generic catalog items and assign integer
+   quotas per branch through the central admin API.
+2. The branch agent refreshes its assigned catalog, quotas, and central
+   consumption totals and retains the snapshot in SQLite.
+3. A branch operator's consumption and `inventory.consumed` outbox entry commit
+   in the same SQLite transaction. The local quota check uses the last-known
+   snapshot plus local pending consumption.
+4. On reconnect, central applies the operation once and compares cumulative
+   branch consumption with the current quota. A quota reduction does not erase
+   or reject consumption that already occurred offline; an excess is recorded
+   and exposed as `over_quota`.
+5. Agents have no stock-transfer or inter-branch synchronization path.

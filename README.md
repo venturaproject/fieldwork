@@ -52,9 +52,8 @@ Run `make help` to see common commands. To stop services while preserving data:
 docker compose -f compose.yml down
 ```
 
-Run `make test-sync-response-loss` for an isolated integration test that drops a
-central receipt, restarts the branch agent, and verifies that retry produces a
-single central work order.
+Run `make test-sync-response-loss` for isolated tests of a lost central receipt
+and offline stock consumption across an agent restart and branch quota change.
 
 To also delete the demo's persisted data:
 
@@ -105,6 +104,7 @@ default).
 - `central/` — central API and PostgreSQL migrations.
 - `agent/` — branch API, SQLite, and synchronization worker.
 - `frontend/` — React interface.
+- `integration-tests/` — Rust black-box runner for isolated Compose workflows.
 - `doc/` — architecture, API, decisions, backend, frontend, and operations
   documentation.
 - `compose.yml` — reproducible local demo.
@@ -125,11 +125,16 @@ recent sync time. Administrators can manage global identities and memberships,
 review identity audit events, and inspect cache freshness. Rejected operations
 include recovery guidance and support retry.
 
-Not implemented or not yet verified: stock, a complete sequence-conflict
-resolution workflow, and interactive fault controls. The response-loss
-integration test covers one retry scenario; broader automated end-to-end
-coverage is still outstanding. The central administration proxy still uses a
-separate shared admin token. Local login should not be treated as
+Stock includes a central generic catalog, integer quotas per branch, local
+consumption with an outbox, and sync that preserves offline consumption when a
+quota was reduced. Branch operators can consume from the Stock page; catalog
+and quota setup uses the central admin API.
+
+Not implemented or not yet verified: a complete sequence-conflict resolution
+workflow and interactive fault controls. The isolated integration test covers
+lost receipts, agent restart, and offline stock consumption; broader automated
+end-to-end coverage is still outstanding. The central administration proxy
+still uses a separate shared admin token. Local login should not be treated as
 production-grade authentication.
 
 ## Documentation
@@ -142,8 +147,3 @@ production-grade authentication.
 - [HTTP API contract](doc/api.md)
 - [Operations and security](doc/operations.md)
 - [Design decisions and limitations](doc/design-principles.md)
-
-## Next objective
-
-Define the branch-level stock model and its quota, offline-consumption, and
-concurrency rules before implementing stock operations.

@@ -117,6 +117,33 @@ struct WorkOrder {
     sync_error: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct InventoryItem {
+    id: String,
+    name: String,
+    unit: String,
+    quota: i64,
+    consumed: i64,
+    pending: i64,
+    available: i64,
+    over_quota: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CentralInventoryItem {
+    id: String,
+    name: String,
+    unit: String,
+    quota: i64,
+    consumed: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsumeInventoryInput {
+    item_id: String,
+    quantity: i64,
+}
+
 #[derive(Serialize)]
 struct Operation {
     operation_id: Uuid,
@@ -394,6 +421,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(create_work_order).get(list_work_orders),
         )
         .route("/api/v1/work-orders/:id/retry", post(retry_work_order))
+        .route(
+            "/api/v1/inventory",
+            get(list_inventory).post(consume_inventory),
+        )
         .route("/api/v1/notifications", get(list_notifications))
         .route(
             "/api/v1/notifications/:id/read",
@@ -1126,6 +1157,29 @@ async fn open_database(path: &str) -> Result<SqlitePool, sqlx::Error> {
     }
     sqlx::query("CREATE TABLE IF NOT EXISTS outbox (operation_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, operation_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(&db).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS inventory_cache (
+            item_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            quota INTEGER NOT NULL CHECK (quota >= 0),
+            consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed >= 0),
+            active INTEGER NOT NULL DEFAULT 1
+        )",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS inventory_consumptions (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK (quantity > 0),
+            sync_status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+    )
+    .execute(&db)
+    .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(&db).await?;
     let has_central_identity_id: i64 = sqlx::query_scalar(
@@ -1216,6 +1270,8 @@ async fn seed_access_catalog(db: &SqlitePool) -> Result<(), sqlx::Error> {
     let permissions = [
         ("work_orders:read", "Consultar partes de trabajo"),
         ("work_orders:create", "Crear partes de trabajo"),
+        ("inventory:read", "Consultar catálogo y cuotas de stock"),
+        ("inventory:consume", "Registrar consumo local de stock"),
         ("sync:run", "Solicitar sincronización"),
         ("users:read", "Consultar usuarios de la sede"),
         ("users:create", "Crear usuarios de la sede"),
@@ -1248,7 +1304,7 @@ async fn seed_access_catalog(db: &SqlitePool) -> Result<(), sqlx::Error> {
         "INSERT OR IGNORE INTO role_permissions(role_id, permission_id)
          SELECT roles.id, permissions.id FROM roles, permissions
          WHERE roles.name = 'branch_operator'
-           AND permissions.name IN ('work_orders:read', 'work_orders:create', 'sync:run')",
+           AND permissions.name IN ('work_orders:read', 'work_orders:create', 'inventory:read', 'inventory:consume', 'sync:run')",
     )
     .execute(db)
     .await?;
@@ -2139,17 +2195,16 @@ async fn update_avatar(
     Json(input): Json<SaveAvatar>,
 ) -> Result<Json<SessionPayload>, (StatusCode, String)> {
     let user = authenticated_user(&state, &headers).await?;
-    if let Some(avatar) = &input.avatar {
-        if avatar.len() > 1_500_000
+    if let Some(avatar) = &input.avatar
+        && (avatar.len() > 1_500_000
             || !(avatar.starts_with("data:image/png;base64,")
                 || avatar.starts_with("data:image/jpeg;base64,")
-                || avatar.starts_with("data:image/webp;base64,"))
-        {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Avatar must be a PNG, JPEG, or WebP under 1 MB".into(),
-            ));
-        }
+                || avatar.starts_with("data:image/webp;base64,")))
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Avatar must be a PNG, JPEG, or WebP under 1 MB".into(),
+        ));
     }
     sqlx::query("UPDATE users SET avatar = ? WHERE id = ?")
         .bind(&input.avatar)
@@ -2298,6 +2353,142 @@ async fn list_work_orders(
         })
         .collect();
     Ok(Json(result))
+}
+
+async fn refresh_inventory_cache(state: &AppState) -> Result<(), (StatusCode, String)> {
+    let response = state
+        .client
+        .get(format!("{}/api/v1/inventory", state.central_url))
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
+        .send()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if !response.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "Central inventory is unavailable".into(),
+        ));
+    }
+    let items: Vec<CentralInventoryItem> = response
+        .json()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let mut tx = state.db.begin().await.map_err(internal)?;
+    sqlx::query("UPDATE inventory_cache SET active = 0")
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    for item in items {
+        let local_pending: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity),0) FROM inventory_consumptions WHERE item_id=? AND sync_status='pending'",
+        ).bind(&item.id).fetch_one(&mut *tx).await.map_err(internal)?;
+        // Central may already have applied an operation whose receipt was lost.
+        // Keep it counted as pending locally until the receipt is durably recorded.
+        let baseline = item.consumed.saturating_sub(local_pending);
+        sqlx::query(
+            "INSERT INTO inventory_cache (item_id,name,unit,quota,consumed,active)
+             VALUES (?,?,?,?,?,1)
+             ON CONFLICT(item_id) DO UPDATE SET name=excluded.name, unit=excluded.unit,
+               quota=excluded.quota, consumed=MAX(inventory_cache.consumed, excluded.consumed), active=1",
+        ).bind(item.id).bind(item.name).bind(item.unit).bind(item.quota).bind(baseline)
+         .execute(&mut *tx).await.map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(())
+}
+
+async fn list_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<InventoryItem>>, (StatusCode, String)> {
+    require_permission(&state, &headers, "inventory:read").await?;
+    // Keep serving the durable local snapshot when central is offline.
+    let _ = refresh_inventory_cache(&state).await;
+    let rows = sqlx::query_as::<_, (String, String, String, i64, i64)>(
+        "SELECT item_id,name,unit,quota,consumed FROM inventory_cache WHERE active=1 ORDER BY name",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal)?;
+    let mut result = Vec::with_capacity(rows.len());
+    for (id, name, unit, quota, consumed) in rows {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity),0) FROM inventory_consumptions WHERE item_id=? AND sync_status='pending'",
+        ).bind(&id).fetch_one(&state.db).await.map_err(internal)?;
+        result.push(InventoryItem {
+            id,
+            name,
+            unit,
+            quota,
+            consumed,
+            pending,
+            available: quota.saturating_sub(consumed).saturating_sub(pending),
+            over_quota: consumed.saturating_add(pending) > quota,
+        });
+    }
+    Ok(Json(result))
+}
+
+async fn consume_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ConsumeInventoryInput>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    require_permission(&state, &headers, "inventory:consume").await?;
+    if input.quantity <= 0 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "quantity must be a positive integer".into(),
+        ));
+    }
+    let item_id = Uuid::parse_str(&input.item_id)
+        .map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "invalid item_id".into()))?;
+    let _ = refresh_inventory_cache(&state).await;
+    let id = Uuid::new_v4();
+    let operation_id = Uuid::new_v4();
+    let mut tx = state.db.begin().await.map_err(internal)?;
+    let item: Option<(i64, i64)> =
+        sqlx::query_as("SELECT quota,consumed FROM inventory_cache WHERE item_id=? AND active=1")
+            .bind(item_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?;
+    let (quota, consumed) = item.ok_or((
+        StatusCode::NOT_FOUND,
+        "inventory item is not available at this branch".into(),
+    ))?;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity),0) FROM inventory_consumptions WHERE item_id=? AND sync_status='pending'",
+    ).bind(item_id.to_string()).fetch_one(&mut *tx).await.map_err(internal)?;
+    if quota.saturating_sub(consumed).saturating_sub(pending) < input.quantity {
+        return Err((StatusCode::CONFLICT, "insufficient local quota".into()));
+    }
+    let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence),0)+1 FROM outbox")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    let payload = serde_json::json!({
+        "consumption_id": id,
+        "item_id": item_id,
+        "quantity": input.quantity
+    });
+    sqlx::query("INSERT INTO inventory_consumptions (id,item_id,quantity) VALUES (?,?,?)")
+        .bind(id.to_string())
+        .bind(item_id.to_string())
+        .bind(input.quantity)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("INSERT INTO outbox (operation_id,sequence,operation_type,payload) VALUES (?,?, 'inventory.consumed', ?)")
+        .bind(operation_id.to_string()).bind(sequence).bind(payload.to_string())
+        .execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": id, "item_id": item_id, "quantity": input.quantity, "sync_status": "pending"
+        })),
+    ))
 }
 
 async fn list_notifications(
@@ -2530,10 +2721,7 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
             .json(&op)
             .send()
             .await
-            .map_err(|error| {
-                let message = error.to_string();
-                message
-            });
+            .map_err(|error| error.to_string());
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -2582,13 +2770,24 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
             return Err(message);
         }
         let accepted = receipt.outcome == "accepted"
-            || (receipt.outcome == "duplicate" && receipt.detail == "applied");
+            || (receipt.outcome == "duplicate" && receipt.detail.starts_with("applied"));
         let rejected = receipt.outcome == "rejected"
             || (receipt.outcome == "duplicate" && receipt.detail != "applied");
         if accepted {
             let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
             sqlx::query("UPDATE outbox SET status = 'confirmed', attempts = attempts + 1, last_error = NULL WHERE operation_id = ?").bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
             sqlx::query("UPDATE work_orders SET sync_status = 'confirmed', sync_error = NULL WHERE id = (SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?)").bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE inventory_consumptions SET sync_status='confirmed'
+                 WHERE id=(SELECT json_extract(payload,'$.consumption_id') FROM outbox WHERE operation_id=?)",
+            ).bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE inventory_cache SET consumed=consumed + COALESCE((
+                    SELECT json_extract(outbox.payload,'$.quantity') FROM outbox
+                    WHERE outbox.operation_id=?
+                 ),0)
+                 WHERE item_id=(SELECT json_extract(outbox.payload,'$.item_id') FROM outbox WHERE outbox.operation_id=?)",
+            ).bind(&operation_id).bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
             tx.commit().await.map_err(|e| e.to_string())?;
             confirmed += 1;
         } else if rejected {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["central", "agent"]
+members = ["central", "agent", "integration-tests"]
 resolver = "2"
 
 [workspace.package]

@@ -1,4 +1,4 @@
-import { Boxes, LayoutDashboard, RefreshCw, Settings, ShieldCheck, Users } from "lucide-react";
+import { Boxes, Clipboard, LayoutDashboard, RefreshCw, Settings, ShieldCheck, Users } from "lucide-react";
 import type { SidebarData } from "@/shared/layout/types";
 import BrandMark from "@/shared/layout/brand-mark";
 import { useLanguage } from "@/i18n/language";
@@ -23,6 +23,7 @@ export function DynamicSidebarData(configuredBranch?: Branch): SidebarData {
         title: t("operations"),
         items: [
           { title: t("workOrders"), url: `/admin/work-orders${branchQuery}`, icon: Boxes, permission: "work_orders:read" },
+          { title: t("inventory"), url: `/admin/inventory${branchQuery}`, icon: Clipboard, permission: "inventory:read" },
           { title: t("sync"), url: `/admin/sync${branchQuery}`, icon: RefreshCw, permission: "sync:run" },
         ],
       },

@@ -70,6 +70,41 @@ Requires a session; responds with `409` if the work order is not rejected.
 Requests an immediate attempt. Responds with the number of operations confirmed
 during that attempt. Requires a session.
 
+### Branch inventory
+
+`GET /api/v1/inventory` requires `inventory:read`. The agent refreshes the
+branch-specific catalog, quota, and central consumed total when central is
+reachable; otherwise it returns the last SQLite snapshot. Each item includes
+`id`, `name`, `unit`, `quota`, `consumed`, `pending`, `available`, and
+`over_quota`. `consumed` is central-confirmed consumption known to the agent;
+`pending` is local consumption not yet durably confirmed.
+
+`POST /api/v1/inventory` requires `inventory:consume` and atomically records a
+local consumption plus its outbox operation. `quantity` must be a positive
+integer and must fit within the branch's last-known available quota. This works
+offline after the agent has cached the branch inventory.
+
+```json
+{ "item_id": "uuid", "quantity": 3 }
+```
+
+`201` response:
+
+```json
+{
+  "id": "consumption-uuid",
+  "item_id": "uuid",
+  "quantity": 3,
+  "sync_status": "pending"
+}
+```
+
+Once reconnected, the consumption is synchronized as an `inventory.consumed`
+operation. Central records it once by stable operation/consumption ID. If the
+current quota is now lower than cumulative consumption, central still accepts
+the already-recorded consumption with detail `applied_over_quota`; the agent
+shows the item as over quota. It is not retroactively rejected.
+
 ### `GET /api/v1/notifications`
 
 Returns up to 50 notifications for the authenticated user and an `unread_count`.
@@ -154,13 +189,39 @@ Request:
 Requires `x-fieldwork-agent-token`. The central service derives the authenticated
 branch from the credential and rejects a mismatch with `branch_id`. A new
 receipt responds with `outcome: accepted`; a previously applied operation ID
-responds with `outcome: duplicate` and `detail: applied`. Unsupported operations
-are recorded as rejected, and sequence conflicts return a client error.
+responds with `outcome: duplicate`. Successful inventory operations can include
+`detail: applied_over_quota` when the branch's current quota is below cumulative
+consumption. Unsupported operations are recorded as rejected, and sequence
+conflicts return a client error.
 
 ### `GET /api/v1/work-orders`
 
 Lists up to 200 central work orders. The local agent API supports paginated
 work-order listing; the UI currently loads at most the latest 200.
+
+### Central inventory administration
+
+All central inventory administration endpoints require
+`x-fieldwork-admin-token`.
+
+- `GET /api/v1/admin/inventory/items` lists catalog entries (including inactive
+  entries).
+- `POST /api/v1/admin/inventory/items` creates an active catalog item:
+  `{"name":"Filter A","unit":"units"}`. Names are 1–120 characters and units
+  1–40 characters.
+- `PUT /api/v1/admin/inventory/items/:id` updates `name`, `unit`, and optionally
+  `active`.
+- `DELETE /api/v1/admin/inventory/items/:id` deactivates the item; historical
+  consumption remains.
+- `PUT /api/v1/admin/inventory/quotas` assigns or replaces a branch quota:
+  `{"branch_id":"branch-1","item_id":"uuid","quota":20}`. Quotas are
+  non-negative integers.
+
+### `GET /api/v1/inventory` (central)
+
+Requires `x-fieldwork-agent-token`. The branch is derived from the credential.
+Returns only active items with a quota assigned to that branch, including its
+quota and cumulative consumption.
 
 ## Outstanding
 

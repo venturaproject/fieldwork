@@ -4,11 +4,15 @@
 
 - `central`: Axum API, PostgreSQL, and SQLx migrations.
 - `branch-agent`: local Axum API, SQLite storage, and synchronization worker.
+- `integration-tests`: Rust black-box runner for isolated Compose workflows;
+  it uses Docker Compose and HTTP but is not part of the production services.
 
 The current contracts exchange JSON over HTTP. The central service uses
 `received_operations` as the durable inbox for the synchronization protocol.
-Idempotent receipt and writes to `work_orders` happen in one PostgreSQL
-transaction.
+Idempotent receipt and business writes happen in one PostgreSQL transaction.
+Inventory lives in `inventory_items`, `branch_inventory_quotas`, and
+`inventory_consumptions`; each agent has SQLite `inventory_cache` and
+`inventory_consumptions` tables alongside its shared `outbox`.
 
 ## Global identity and local branch sessions
 
@@ -74,6 +78,34 @@ is stored in the local outbox and exposed on the work order.
 The protocol still needs hardening: clearer classification of transient errors,
 persisting attempts before each send, permanent per-branch sequence rules, and
 tests for mutation and reordering.
+
+## Inventory and offline consumption
+
+Central inventory administration is protected by the central admin token.
+Catalog items are generic (name and unit), quotas are non-negative integer
+values per branch, and consumption quantities are positive integers. The branch
+agent fetches only active catalog entries with a quota for its authenticated
+branch. It refreshes this snapshot when the inventory API is read, and serves
+the saved snapshot when central is unreachable.
+
+The local consume handler checks `quota - consumed - pending` against the
+requested quantity, then inserts both a local consumption row and its
+`inventory.consumed` outbox operation in one SQLite transaction. Central
+authenticates the branch, persists the consumption and receipt atomically, and
+deduplicates retries. If the central quota has fallen below the resulting
+cumulative consumption, the operation remains accepted with
+`applied_over_quota`; the local projection marks the branch item over quota.
+Quota changes do not undo or reject an offline consumption that has already
+happened.
+
+The isolated Compose integration test exercises a local inventory snapshot,
+blocked agent-to-central traffic, consumption across an agent restart, a central
+quota reduction, and the final over-quota confirmation.
+
+Run the black-box workflows with `make test-sync-response-loss`. The runner is
+Rust so orchestration and HTTP assertions use the backend's language; it invokes
+Docker Compose as an external test dependency. Ordinary `make test` runs only
+the package unit tests and does not require the integration environment.
 
 ## Local notifications
 
