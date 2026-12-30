@@ -1,0 +1,142 @@
+# Fieldwork
+
+<p align="center">
+  <img src="doc/header.png" alt="Fieldwork: offline operations and branch synchronization" width="100%">
+</p>
+
+[Project overview on GitHub Pages](https://venturaproject.github.io/fieldwork/) · [Architecture](doc/architecture.md) · [Run locally](#quick-start)
+
+Fieldwork is a reference application for exploring offline operations and
+reliable synchronization in a multi-branch organization. The MVP starts with a
+small, verifiable workflow: create a work order at a branch, persist it in
+SQLite, and synchronize it with the central service without duplicating its
+effect when requests are retried.
+
+This is not an entity-per-service microservice architecture. It consists of a
+central API, a local agent for each branch, and a decoupled web application.
+Branches use independent SQLite databases; the central service uses PostgreSQL.
+
+![Fieldwork dashboard showing branch fleet status and local operations](doc/dashboard-overview.png)
+
+## Stack
+
+- Central service and agents: Rust 2024, Axum, Tokio, and SQLx.
+- Central service: PostgreSQL.
+- Each agent: persistent SQLite.
+- Frontend: React, TypeScript, Vite, and TanStack Query.
+- Development: Docker Compose. Toxiproxy is reserved for network-failure
+  scenarios.
+
+## Quick start
+
+Requirement: Docker with Compose.
+
+```bash
+cp .env.example .env
+make up
+```
+
+Open the frontend behind Nginx at <http://localhost:8086>. Nginx serves the SPA
+and routes `/agent/branch-1/`, `/agent/branch-2/`, and `/agent/branch-3/` to the
+corresponding agent. The central service is available at
+`http://localhost:8000`; agents are also directly accessible on ports `8101`,
+`8102`, and `8103` for local diagnostics.
+
+Run `make help` to see common commands. To stop services while preserving data:
+
+```bash
+docker compose -f compose.yml down
+```
+
+To also delete the demo's persisted data:
+
+```bash
+docker compose -f compose.yml down -v
+```
+
+The first startup compiles Rust and downloads Node dependencies, so it may take
+a while. Each branch has its own SQLite volume. Agents synchronize automatically
+every two seconds and also expose an endpoint for requesting an immediate
+attempt.
+
+Deployed branches can be renamed or enabled/disabled from **Settings →
+Application settings** (administrators only). The repeater can prepare new
+branches; they remain pending and do not appear on the login screen until an
+agent registers with that ID. Making a branch operational also requires
+configuring its agent, credentials, volume, and proxy route. Outside local
+development, configure a unique agent credential with
+`FIELDWORK_AGENT_TOKEN_BRANCH_1`, etc. To revoke or rotate one, update the
+credential in both the central service and its agent, then restart both
+services.
+
+## Demo access
+
+The demo account has a global identity and a branch membership on each
+provisioned agent:
+
+- Email: `operator@fieldwork.local`
+- Password: `local-demo-only`
+
+These credentials are for local development only. They can be changed with
+`FIELDWORK_DEMO_EMAIL` and `FIELDWORK_DEMO_PASSWORD` in `.env` before starting
+the agents. Central authenticates the global identity and lists enabled branch
+memberships. After authentication, the app opens the last authorized branch (or
+the first available one) without showing a branch chooser on the login screen.
+Users with multiple memberships can review and switch branches from their
+profile; users with one membership see no branch-switching controls. Each agent
+keeps an Argon2 credential cache and durable sessions in SQLite, and the browser
+receives a separate `HttpOnly` cookie per branch session. The cache allows local
+authentication during a central-service outage. Roles and permissions remain
+specific to each branch.
+The notification center stores user-scoped read state locally and includes a
+one-time demo notification when `FIELDWORK_DEMO_NOTIFICATION=true` (the Compose
+default).
+
+## Repository layout
+
+- `central/` — central API and PostgreSQL migrations.
+- `agent/` — branch API, SQLite, and synchronization worker.
+- `frontend/` — React interface.
+- `doc/` — architecture, API, decisions, backend, frontend, and operations
+  documentation.
+- `compose.yml` — reproducible local demo.
+
+## Current MVP status
+
+Implemented: global identity login and branch memberships with local credential
+caches; branch-specific administration of users, roles, and permissions;
+`HttpOnly` sessions persisted in SQLite; atomic work-order and outbox
+creation in SQLite; HTTP synchronization and transactional receipt/effect
+persistence in PostgreSQL; central branch configuration; per-agent credentials
+for registration and synchronization; rejected-work-order details and manual
+retry; and bounded work-order listing with `limit`/`offset`. The agent retains
+pending operations when the central service is unavailable. The notification
+center persists user-scoped events and read state in the agent's SQLite
+database. Central branch status includes agent heartbeats, queue counts and
+recent sync time. Administrators can manage global identities and memberships,
+review identity audit events, and inspect cache freshness. Rejected operations
+include recovery guidance and support retry.
+
+Not implemented or not yet verified: stock, a complete sequence-conflict
+resolution workflow, Toxiproxy fault controls, response-loss-after-commit
+injection, and automated end-to-end coverage. The central administration proxy
+still uses a separate shared admin token. Local login should not be treated as
+production-grade authentication.
+
+## Documentation
+
+- [Project overview page source](site/index.html) · [Pages deployment notes](doc/site-deployment.md)
+- [Technical documentation index](doc/README.md)
+- [Architecture](doc/architecture.md)
+- [Backend](doc/backend.md)
+- [Frontend](doc/frontend.md)
+- [HTTP API contract](doc/api.md)
+- [Operations and security](doc/operations.md)
+- [Design decisions and limitations](doc/design-principles.md)
+
+## Next objective
+
+Add integration tests that verify persistence across restart and idempotency
+after a response is lost following the central commit. Then connect the fault
+proxy in Compose and expand the domain to branch-level stock consumption and
+quotas.

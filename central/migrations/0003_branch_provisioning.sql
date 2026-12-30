@@ -1,0 +1,2 @@
+ALTER TABLE branches
+    ADD COLUMN provisioned BOOLEAN NOT NULL DEFAULT TRUE;

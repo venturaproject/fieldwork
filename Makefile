@@ -1,0 +1,63 @@
+COMPOSE := docker compose -f compose.yml
+
+.PHONY: help up down restart ps logs central-logs agent-logs test check fmt frontend-install frontend-build lint health faults clean-data
+
+help: ## Show common commands
+	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-18s %s\n", $$1, $$2}'
+
+up: ## Build and start the local demo in the background
+	$(COMPOSE) up --build -d
+
+down: ## Stop containers and preserve named volumes
+	$(COMPOSE) down
+
+restart: ## Restart the running demo
+	$(COMPOSE) restart
+
+ps: ## Show service status
+	$(COMPOSE) ps -a
+
+logs: ## Follow logs from all services
+	$(COMPOSE) logs -f --tail=100
+
+central-logs: ## Follow central API logs
+	$(COMPOSE) logs -f --tail=100 central
+
+agent-logs: ## Follow logs from all branch agents
+	$(COMPOSE) logs -f --tail=100 agent-1 agent-2 agent-3
+
+test: ## Run Rust unit tests inside the central Rust container
+	$(COMPOSE) run --rm --no-deps central cargo test --workspace
+
+check: ## Check all Rust workspace packages inside the container
+	$(COMPOSE) run --rm --no-deps central cargo check --workspace
+
+fmt: ## Format Rust workspace inside the container
+	$(COMPOSE) run --rm --no-deps central sh -c 'rustup component add rustfmt && cargo fmt --all'
+
+frontend-install: ## Install frontend dependencies inside Node container
+	$(COMPOSE) run --rm --no-deps frontend sh -c 'corepack enable && pnpm install --frozen-lockfile'
+
+frontend-build: ## Build frontend inside Node container
+	$(COMPOSE) run --rm --no-deps frontend sh -c 'corepack enable && pnpm install --frozen-lockfile && pnpm build'
+
+lint: ## Lint frontend inside Node container
+	$(COMPOSE) run --rm --no-deps frontend sh -c 'corepack enable && pnpm install --frozen-lockfile && pnpm lint'
+
+health: ## Check central and the three local agents
+	@set -e; \
+	for service in frontend=http://localhost:$${FIELDWORK_HTTP_PORT:-8086} central=http://localhost:8000 branch-1=http://localhost:8101 branch-2=http://localhost:8102 branch-3=http://localhost:8103; do \
+		name=$${service%%=*}; url=$${service#*=}; path=/health; ready=0; \
+		if [ "$$name" = frontend ]; then path=/; fi; \
+		for attempt in $$(seq 1 60); do \
+			if curl --fail --silent "$$url$$path" >/dev/null; then ready=1; break; fi; \
+			sleep 2; \
+		done; \
+		if [ "$$ready" -eq 1 ]; then echo "$$name: ok"; else echo "$$name: not ready ($$url$$path)" >&2; exit 1; fi; \
+	done
+
+faults: ## Start the development-only Toxiproxy container
+	$(COMPOSE) --profile faults up -d toxiproxy
+
+clean-data: ## Stop the demo and DELETE its database and branch volumes
+	$(COMPOSE) down -v

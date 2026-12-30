@@ -1,0 +1,167 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: fieldwork
+      POSTGRES_PASSWORD: fieldwork_local
+      POSTGRES_DB: fieldwork
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fieldwork -d fieldwork"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  central:
+    image: rust:1.91-bookworm
+    working_dir: /workspace
+    command: cargo run -p central
+    volumes:
+      - .:/workspace
+      - cargo-cache:/usr/local/cargo/registry
+      - central-target:/workspace/target
+    environment:
+      DATABASE_URL: postgres://fieldwork:fieldwork_local@postgres:5432/fieldwork
+      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      FIELDWORK_AGENT_TOKENS: ${FIELDWORK_AGENT_TOKENS:-branch-1=${FIELDWORK_AGENT_TOKEN_BRANCH_1:-fieldwork-local-agent-1},branch-2=${FIELDWORK_AGENT_TOKEN_BRANCH_2:-fieldwork-local-agent-2},branch-3=${FIELDWORK_AGENT_TOKEN_BRANCH_3:-fieldwork-local-agent-3}}
+      RUST_LOG: central=info,tower_http=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  agent-1:
+    image: rust:1.91-bookworm
+    working_dir: /workspace
+    command: cargo run -p branch-agent
+    volumes:
+      - .:/workspace
+      - cargo-cache:/usr/local/cargo/registry
+      - agent-target:/workspace/target
+      - branch-1-data:/data
+    environment:
+      BRANCH_ID: branch-1
+      BRANCH_NAME: Madrid · Centro
+      BRANCH_CITY: Madrid
+      BRANCH_CODE: MAD
+      SQLITE_PATH: /data/branch.db
+      CENTRAL_URL: http://central:8000
+      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_1:-fieldwork-local-agent-1}
+      DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
+      DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}
+      DEMO_NOTIFICATION: ${FIELDWORK_DEMO_NOTIFICATION:-true}
+      RUST_LOG: branch_agent=info
+    ports: ["8101:8100"]
+    depends_on: [central]
+
+  agent-2:
+    image: rust:1.91-bookworm
+    working_dir: /workspace
+    command: cargo run -p branch-agent
+    volumes:
+      - .:/workspace
+      - cargo-cache:/usr/local/cargo/registry
+      - agent-target:/workspace/target
+      - branch-2-data:/data
+    environment:
+      BRANCH_ID: branch-2
+      BRANCH_NAME: Valencia · Norte
+      BRANCH_CITY: Valencia
+      BRANCH_CODE: VLC
+      SQLITE_PATH: /data/branch.db
+      CENTRAL_URL: http://central:8000
+      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_2:-fieldwork-local-agent-2}
+      DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
+      DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}
+      DEMO_NOTIFICATION: ${FIELDWORK_DEMO_NOTIFICATION:-true}
+      RUST_LOG: branch_agent=info
+    ports: ["8102:8100"]
+    depends_on: [central]
+
+  agent-3:
+    image: rust:1.91-bookworm
+    working_dir: /workspace
+    command: cargo run -p branch-agent
+    volumes:
+      - .:/workspace
+      - cargo-cache:/usr/local/cargo/registry
+      - agent-target:/workspace/target
+      - branch-3-data:/data
+    environment:
+      BRANCH_ID: branch-3
+      BRANCH_NAME: Bilbao · Taller
+      BRANCH_CITY: Bilbao
+      BRANCH_CODE: BIO
+      SQLITE_PATH: /data/branch.db
+      CENTRAL_URL: http://central:8000
+      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_3:-fieldwork-local-agent-3}
+      DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
+      DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}
+      DEMO_NOTIFICATION: ${FIELDWORK_DEMO_NOTIFICATION:-true}
+      RUST_LOG: branch_agent=info
+    ports: ["8103:8100"]
+    depends_on: [central]
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /workspace/frontend
+    command: sh -c "corepack enable && pnpm install && pnpm dev"
+    volumes:
+      - ./frontend:/workspace/frontend
+      - frontend-modules:/workspace/frontend/node_modules
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5173/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+    depends_on: [agent-1, agent-2, agent-3]
+
+  nginx:
+    image: nginx:1.27-alpine
+    depends_on:
+      frontend:
+        condition: service_healthy
+      agent-1:
+        condition: service_started
+      agent-2:
+        condition: service_started
+      agent-3:
+        condition: service_started
+    volumes:
+      - ./infrastructure/nginx/nginx.dev.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${FIELDWORK_HTTP_PORT:-8086}:80"
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0"]
+    ports: ["8474:8474"]
+    profiles: ["faults"]
+
+volumes:
+  postgres-data:
+  cargo-cache:
+  central-target:
+  agent-target:
+  branch-1-data:
+  branch-2-data:
+  branch-3-data:
+  frontend-modules:
+
+networks:
+  default:
+    ipam:
+      config:
+        # Docker Desktop already has many networks from other workspaces.
+        # Keep this project on a documented, unused local subnet.
+        - subnet: 10.242.0.0/24

@@ -1,0 +1,19 @@
+[package]
+name = "central"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+tower-http = { version = "0.5", features = ["trace"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+uuid.workspace = true
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2 = "0.10"
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
