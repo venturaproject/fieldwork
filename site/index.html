@@ -20,6 +20,23 @@
         --cyan: #19c8e3;
         --panel: #0c1a23;
       }
+      :root[data-theme="light"] {
+        color-scheme: light;
+        background: #f5f8fa;
+        color: #17252d;
+        --muted: #526873;
+        --line: #d7e1e6;
+        --cyan: #087f98;
+        --panel: #fff;
+      }
+      :root[data-theme="light"] .brand { color: #17252d; }
+      :root[data-theme="light"] .nav-links a:hover { color: #087f98; }
+      :root[data-theme="light"] .button { background: #e8f4f6; color: #12323a; }
+      :root[data-theme="light"] .button.primary { background: #087f98; color: #fff; }
+      :root[data-theme="light"] .node { background: #f0f7f8; color: #17252d; }
+      :root[data-theme="light"] .branch strong { color: #17252d; }
+      :root[data-theme="light"] .tag { background: #fff; color: #304852; border-color: #cad9df; }
+      :root[data-theme="light"] .note { background: #fff8e9; color: #59451f; }
       * { box-sizing: border-box; }
       body { margin: 0; min-width: 320px; }
       a { color: inherit; }
@@ -31,6 +48,10 @@
       .nav-links { display: flex; flex-wrap: wrap; gap: 20px; color: var(--muted); font-size: .9rem; }
       .nav-links a { text-decoration: none; }
       .nav-links a:hover { color: #fff; }
+      .preferences { display: flex; align-items: center; gap: 9px; }
+      .preference-control { min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 0 10px; background: var(--panel); color: inherit; font: inherit; }
+      button.preference-control { cursor: pointer; }
+      .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
       .hero { padding: 42px 0 30px; }
       .hero-image { display: block; width: 100%; height: auto; border: 1px solid #163b49; border-radius: 16px; box-shadow: 0 20px 70px #0008; }
       .intro { max-width: 790px; margin: 48px auto 62px; text-align: center; }
@@ -85,28 +106,32 @@
   </head>
   <body>
     <header>
-      <nav class="wrap nav" aria-label="Main navigation">
+      <nav class="wrap nav" data-i18n-attr="aria-label:navLabel" aria-label="Main navigation">
         <a class="brand" href="#top">FIELDWORK<span>.</span></a>
+        <div class="preferences">
+          <label><span class="sr-only" data-i18n="languageLabel">Language</span><select id="language" class="preference-control" aria-label="Language"><option value="en">English</option><option value="es">Español</option></select></label>
+          <button id="theme-toggle" class="preference-control" type="button" aria-label="Switch to light mode">☀ <span data-i18n="lightMode">Light</span></button>
+        </div>
         <div class="nav-links">
-          <a href="#architecture">Architecture</a>
-          <a href="#features">What it explores</a>
-          <a href="#demo">Run the demo</a>
-          <a href="__SOURCE_URL__">Source code ↗</a>
+          <a href="#architecture" data-i18n="navArchitecture">Architecture</a>
+          <a href="#features" data-i18n="navFeatures">What it explores</a>
+          <a href="#demo" data-i18n="navDemo">Run the demo</a>
+          <a href="__SOURCE_URL__" data-i18n="navSource">Source code ↗</a>
         </div>
       </nav>
     </header>
     <main id="top">
       <div class="wrap hero">
-        <img class="hero-image" src="assets/fieldwork-header.png" alt="Fieldwork overview: offline operations, branch synchronization, architecture, and technology stack">
+        <img class="hero-image" src="assets/fieldwork-header.png" data-i18n-attr="alt:heroAlt" alt="Fieldwork overview: offline operations, branch synchronization, architecture, and technology stack">
       </div>
       <div class="wrap">
         <div class="intro">
-          <div class="eyebrow">A distributed systems learning project</div>
-          <h1>Keep field operations moving when the network doesn't.</h1>
-          <p>Fieldwork is a reference application for exploring local-first workflows, reliable synchronization, and branch-scoped access in a multi-site organization.</p>
+          <div class="eyebrow" data-i18n="eyebrow">A distributed systems learning project</div>
+          <h1 data-i18n="headline">Keep field operations moving when the network doesn't.</h1>
+          <p data-i18n="intro">Fieldwork is a reference application for exploring local-first workflows, reliable synchronization, and branch-scoped access in a multi-site organization.</p>
           <div class="actions">
-            <a class="button primary" href="__SOURCE_URL__">Explore the source</a>
-            <a class="button" href="#architecture">See how it works</a>
+            <a class="button primary" href="__SOURCE_URL__" data-i18n="sourceCta">Explore the source</a>
+            <a class="button" href="#architecture" data-i18n="howCta">See how it works</a>
           </div>
         </div>
       </div>
@@ -114,28 +139,28 @@
       <section id="architecture">
         <div class="wrap">
           <div class="section-heading">
-            <h2>Central coordination, local operation</h2>
-            <p>Each branch has an independent Rust agent and SQLite database. A central Rust API and PostgreSQL database coordinate identity and receive synchronized work. The React client talks to the branch agent for local operations.</p>
+            <h2 data-i18n="architectureTitle">Central coordination, local operation</h2>
+            <p data-i18n="architectureText">Each branch has an independent Rust agent and SQLite database. A central Rust API and PostgreSQL database coordinate identity and receive synchronized work. The React client talks to the branch agent for local operations.</p>
           </div>
           <div class="architecture">
             <article class="card">
               <span class="icon" aria-hidden="true">⌘</span>
-              <h3>One branch at a time</h3>
-              <p>A browser session operates in one branch context. Users with multiple memberships can switch from their profile; branch roles remain independent.</p>
-              <div class="diagram" aria-label="Web application connects to a central service">
-                <div class="node"><strong>Web app</strong>React · TypeScript</div>
+              <h3 data-i18n="oneBranch">One branch at a time</h3>
+              <p data-i18n="oneBranchText">A browser session operates in one branch context. Users with multiple memberships can switch from their profile; branch roles remain independent.</p>
+              <div class="diagram" data-i18n-attr="aria-label:diagramLabel" aria-label="Web application connects to a central service">
+                <div class="node"><strong data-i18n="webApp">Web app</strong>React · TypeScript</div>
                 <span class="arrow" aria-hidden="true">↔</span>
-                <div class="node"><strong>Central API</strong>Rust · PostgreSQL</div>
+                <div class="node"><strong data-i18n="centralApi">Central API</strong>Rust · PostgreSQL</div>
               </div>
             </article>
             <article class="card">
               <span class="icon" aria-hidden="true">↻</span>
-              <h3>Branch agents own local work</h3>
-              <p>Work is committed locally with an outbox record before the agent attempts delivery to central.</p>
+              <h3 data-i18n="agentsTitle">Branch agents own local work</h3>
+              <p data-i18n="agentsText">Work is committed locally with an outbox record before the agent attempts delivery to central.</p>
               <div class="branch-stack">
-                <div class="branch"><strong>Branch 1 · Agent</strong><span>SQLite · local API</span></div>
-                <div class="branch"><strong>Branch 2 · Agent</strong><span>SQLite · local API</span></div>
-                <div class="branch"><strong>Branch 3 · Agent</strong><span>SQLite · local API</span></div>
+                 <div class="branch"><strong data-i18n="branch1">Branch 1 · Agent</strong><span data-i18n="localApi">SQLite · local API</span></div>
+                 <div class="branch"><strong data-i18n="branch2">Branch 2 · Agent</strong><span data-i18n="localApi">SQLite · local API</span></div>
+                 <div class="branch"><strong data-i18n="branch3">Branch 3 · Agent</strong><span data-i18n="localApi">SQLite · local API</span></div>
               </div>
             </article>
           </div>
@@ -145,14 +170,14 @@
       <section id="features">
         <div class="wrap">
           <div class="section-heading">
-            <h2>What this project explores</h2>
-            <p>The emphasis is on visible, testable system behavior—not just drawing boxes around services.</p>
+            <h2 data-i18n="featuresTitle">What this project explores</h2>
+            <p data-i18n="featuresText">The emphasis is on visible, testable system behavior—not just drawing boxes around services.</p>
           </div>
           <div class="grid">
-            <article class="card"><span class="icon" aria-hidden="true">◉</span><h3>Offline-first capture</h3><p>Persist branch work locally so a temporary central outage does not block the core workflow.</p></article>
-            <article class="card"><span class="icon" aria-hidden="true">↻</span><h3>Idempotent sync</h3><p>Queue operations durably, retry safely, and record the central effect transactionally.</p></article>
-            <article class="card"><span class="icon" aria-hidden="true">⌂</span><h3>Global identity, local roles</h3><p>One identity can belong to multiple branches while each branch keeps its own roles and permissions.</p></article>
-            <article class="card"><span class="icon" aria-hidden="true">◎</span><h3>Operational visibility</h3><p>Heartbeat status, queue counts, last synchronization, guided retry, and security audit events.</p></article>
+            <article class="card"><span class="icon" aria-hidden="true">◉</span><h3 data-i18n="offlineTitle">Offline-first capture</h3><p data-i18n="offlineText">Persist branch work locally so a temporary central outage does not block the core workflow.</p></article>
+            <article class="card"><span class="icon" aria-hidden="true">↻</span><h3 data-i18n="syncTitle">Idempotent sync</h3><p data-i18n="syncText">Queue operations durably, retry safely, and record the central effect transactionally.</p></article>
+            <article class="card"><span class="icon" aria-hidden="true">⌂</span><h3 data-i18n="identityTitle">Global identity, local roles</h3><p data-i18n="identityText">One identity can belong to multiple branches while each branch keeps its own roles and permissions.</p></article>
+            <article class="card"><span class="icon" aria-hidden="true">◎</span><h3 data-i18n="visibilityTitle">Operational visibility</h3><p data-i18n="visibilityText">Heartbeat status, queue counts, last synchronization, guided retry, and security audit events.</p></article>
           </div>
         </div>
       </section>
@@ -160,25 +185,25 @@
       <section>
         <div class="wrap">
           <div class="section-heading">
-            <h2>A look at the running application</h2>
-            <p>The dashboard surfaces local work and the reported status of the branch fleet in one place.</p>
+            <h2 data-i18n="appTitle">A look at the running application</h2>
+            <p data-i18n="appText">The dashboard surfaces local work and the reported status of the branch fleet in one place.</p>
           </div>
-          <img class="screenshot" src="assets/dashboard-overview.png" alt="Fieldwork dashboard showing work-order counts, central and agent connectivity, and three branch status cards">
-          <p class="caption">Playwright capture of the local Compose demo at desktop width. Demo data and branch names are illustrative.</p>
+          <img class="screenshot" src="assets/dashboard-overview.png" data-i18n-attr="alt:screenshotAlt" alt="Fieldwork dashboard showing work-order counts, central and agent connectivity, and three branch status cards">
+          <p class="caption" data-i18n="caption">Playwright capture of the local Compose demo at desktop width. Demo data and branch names are illustrative.</p>
         </div>
       </section>
 
       <section id="demo">
         <div class="wrap">
           <div class="section-heading">
-            <h2>Run it locally</h2>
-            <p>Docker Compose starts the frontend, central API, PostgreSQL, and three branch agents.</p>
+            <h2 data-i18n="demoTitle">Run it locally</h2>
+            <p data-i18n="demoText">Docker Compose starts the frontend, central API, PostgreSQL, and three branch agents.</p>
           </div>
           <div class="card">
             <pre><code>cp .env.example .env
 make up</code></pre>
-            <p class="muted">Open <code>http://localhost:8086</code>. Local demo credentials and setup details are documented in the repository README.</p>
-            <div class="stack" aria-label="Technology stack">
+            <p class="muted"><span data-i18n="open">Open</span> <code>http://localhost:8086</code><span data-i18n="readme">. Local demo credentials and setup details are documented in the repository README.</span></p>
+            <div class="stack" data-i18n-attr="aria-label:stackLabel" aria-label="Technology stack">
               <span class="tag">Rust</span><span class="tag">Axum</span><span class="tag">Tokio</span><span class="tag">SQLx</span><span class="tag">React</span><span class="tag">TypeScript</span><span class="tag">TanStack Query</span><span class="tag">PostgreSQL</span><span class="tag">SQLite</span><span class="tag">Docker Compose</span>
             </div>
           </div>
@@ -188,18 +213,116 @@ make up</code></pre>
       <section>
         <div class="wrap">
           <div class="section-heading">
-            <h2>Intentionally honest about the boundary</h2>
-            <p>This is a portfolio and learning project, not a production-ready operations platform.</p>
+            <h2 data-i18n="limitsTitle">Intentionally honest about the boundary</h2>
+            <p data-i18n="limitsText">This is a portfolio and learning project, not a production-ready operations platform.</p>
           </div>
-          <div class="note">Offline branches retain cached access until they reconnect, so revocations cannot arrive immediately. General sequence-conflict resolution, automated end-to-end fault testing, and production-grade authentication are not implemented yet.</div>
+          <div class="note" data-i18n="limitsNote">Offline branches retain cached access until they reconnect, so revocations cannot arrive immediately. General sequence-conflict resolution, automated end-to-end fault testing, and production-grade authentication are not implemented yet.</div>
         </div>
       </section>
     </main>
     <footer>
       <div class="wrap nav">
-        <span>Fieldwork · Distributed systems exploration</span>
-        <span><a href="__SOURCE_URL__">View source on GitHub ↗</a></span>
+        <span data-i18n="footer">Fieldwork · Distributed systems exploration</span>
+        <span><a href="__SOURCE_URL__" data-i18n="footerSource">View source on GitHub ↗</a></span>
       </div>
     </footer>
+    <script>
+      const translations = {
+        en: {
+          languageLabel:"Language", navLabel:"Main navigation", centralApi:"Central API", branch1:"Branch 1 · Agent", branch2:"Branch 2 · Agent", branch3:"Branch 3 · Agent", localApi:"SQLite · local API",
+          lightMode:"Light", darkMode:"Dark", switchLight:"Switch to light mode", switchDark:"Switch to dark mode",
+          navArchitecture:"Architecture", navFeatures:"What it explores", navDemo:"Run the demo", navSource:"Source code ↗",
+          heroAlt:"Fieldwork overview: offline operations, branch synchronization, architecture, and technology stack",
+          eyebrow:"A distributed systems learning project", headline:"Keep field operations moving when the network doesn't.",
+          intro:"Fieldwork is a reference application for exploring local-first workflows, reliable synchronization, and branch-scoped access in a multi-site organization.",
+          sourceCta:"Explore the source", howCta:"See how it works", architectureTitle:"Central coordination, local operation",
+          architectureText:"Each branch has an independent Rust agent and SQLite database. A central Rust API and PostgreSQL database coordinate identity and receive synchronized work. The React client talks to the branch agent for local operations.",
+          oneBranch:"One branch at a time", oneBranchText:"A browser session operates in one branch context. Users with multiple memberships can switch from their profile; branch roles remain independent.",
+          diagramLabel:"Web application connects to a central service", webApp:"Web app", agentsTitle:"Branch agents own local work",
+          agentsText:"Work is committed locally with an outbox record before the agent attempts delivery to central.",
+          featuresTitle:"What this project explores", featuresText:"The emphasis is on visible, testable system behavior—not just drawing boxes around services.",
+          offlineTitle:"Offline-first capture", offlineText:"Persist branch work locally so a temporary central outage does not block the core workflow.",
+          syncTitle:"Idempotent sync", syncText:"Queue operations durably, retry safely, and record the central effect transactionally.",
+          identityTitle:"Global identity, local roles", identityText:"One identity can belong to multiple branches while each branch keeps its own roles and permissions.",
+          visibilityTitle:"Operational visibility", visibilityText:"Heartbeat status, queue counts, last synchronization, guided retry, and security audit events.",
+          appTitle:"A look at the running application", appText:"The dashboard surfaces local work and the reported status of the branch fleet in one place.",
+          screenshotAlt:"Fieldwork dashboard showing work-order counts, central and agent connectivity, and three branch status cards",
+          caption:"Playwright capture of the local Compose demo at desktop width. Demo data and branch names are illustrative.",
+          demoTitle:"Run it locally", demoText:"Docker Compose starts the frontend, central API, PostgreSQL, and three branch agents.",
+          open:"Open", readme:". Local demo credentials and setup details are documented in the repository README.",
+          stackLabel:"Technology stack", limitsTitle:"Intentionally honest about the boundary",
+          limitsText:"This is a portfolio and learning project, not a production-ready operations platform.",
+          limitsNote:"Offline branches retain cached access until they reconnect, so revocations cannot arrive immediately. General sequence-conflict resolution, automated end-to-end fault testing, and production-grade authentication are not implemented yet.",
+          footer:"Fieldwork · Distributed systems exploration", footerSource:"View source on GitHub ↗"
+        },
+        es: {
+          languageLabel:"Idioma", navLabel:"Navegación principal", centralApi:"API central", branch1:"Sede 1 · Agente", branch2:"Sede 2 · Agente", branch3:"Sede 3 · Agente", localApi:"SQLite · API local",
+          lightMode:"Claro", darkMode:"Oscuro", switchLight:"Cambiar al modo claro", switchDark:"Cambiar al modo oscuro",
+          navArchitecture:"Arquitectura", navFeatures:"Qué explora", navDemo:"Ejecutar la demo", navSource:"Código fuente ↗",
+          heroAlt:"Resumen de Fieldwork: operaciones sin conexión, sincronización entre sedes, arquitectura y tecnologías",
+          eyebrow:"Un proyecto de aprendizaje sobre sistemas distribuidos", headline:"Mantén las operaciones de campo en marcha, aunque falle la red.",
+          intro:"Fieldwork es una aplicación de referencia para explorar flujos de trabajo locales, sincronización fiable y acceso por sede en una organización con múltiples ubicaciones.",
+          sourceCta:"Explorar el código", howCta:"Ver cómo funciona", architectureTitle:"Coordinación central, operación local",
+          architectureText:"Cada sede tiene un agente Rust y una base de datos SQLite independientes. Una API central en Rust y PostgreSQL coordinan la identidad y reciben el trabajo sincronizado. El cliente React se comunica con el agente de la sede para las operaciones locales.",
+          oneBranch:"Una sede a la vez", oneBranchText:"Una sesión del navegador opera en el contexto de una sede. Quienes pertenecen a varias pueden cambiar desde su perfil; los roles son independientes en cada sede.",
+          diagramLabel:"La aplicación web se conecta a un servicio central", webApp:"Aplicación web", agentsTitle:"Los agentes gestionan el trabajo local",
+          agentsText:"El trabajo se guarda localmente con un registro de salida antes de que el agente intente enviarlo al servicio central.",
+          featuresTitle:"Qué explora este proyecto", featuresText:"El enfoque está en comportamientos del sistema visibles y verificables, no solo en dibujar cajas alrededor de servicios.",
+          offlineTitle:"Captura sin conexión", offlineText:"Guarda el trabajo de la sede localmente para que una interrupción central temporal no bloquee el flujo principal.",
+          syncTitle:"Sincronización idempotente", syncText:"Encola operaciones de forma duradera, reintenta con seguridad y registra transaccionalmente el efecto central.",
+          identityTitle:"Identidad global, roles locales", identityText:"Una identidad puede pertenecer a varias sedes, cada una con sus propios roles y permisos.",
+          visibilityTitle:"Visibilidad operativa", visibilityText:"Estado de actividad, tamaño de colas, última sincronización, reintentos guiados y eventos de auditoría de seguridad.",
+          appTitle:"Una vista de la aplicación en funcionamiento", appText:"El panel muestra el trabajo local y el estado informado de las sedes en un solo lugar.",
+          screenshotAlt:"Panel de Fieldwork con recuentos de órdenes, conectividad central y de agentes, y tarjetas de estado de tres sedes",
+          caption:"Captura de Playwright de la demo local con Compose en escritorio. Los datos y nombres de sedes son ilustrativos.",
+          demoTitle:"Ejecutar localmente", demoText:"Docker Compose inicia el frontend, la API central, PostgreSQL y tres agentes de sede.",
+          open:"Abre", readme:". Las credenciales de la demo y las instrucciones de configuración están en el README del repositorio.",
+          stackLabel:"Tecnologías", limitsTitle:"Límites explicados con honestidad",
+          limitsText:"Es un proyecto de portafolio y aprendizaje, no una plataforma de operaciones lista para producción.",
+          limitsNote:"Las sedes sin conexión conservan el acceso en caché hasta reconectarse, por lo que las revocaciones no se aplican de inmediato. Aún no están implementados la resolución general de conflictos de secuencia, las pruebas automatizadas de fallos de extremo a extremo ni la autenticación para producción.",
+          footer:"Fieldwork · Exploración de sistemas distribuidos", footerSource:"Ver el código en GitHub ↗"
+        }
+      };
+      const root = document.documentElement;
+      const languageControl = document.querySelector("#language");
+      const themeButton = document.querySelector("#theme-toggle");
+      function setLanguage(language) {
+        const words = translations[language];
+        root.lang = language;
+        document.title = language === "es" ? "Fieldwork — operaciones sin conexión, sincronización fiable" : "Fieldwork — offline operations, reliable sync";
+        document.querySelector('meta[name="description"]').content = language === "es"
+          ? "Fieldwork es una aplicación de referencia para explorar operaciones de campo sin conexión, persistencia local por sede y sincronización fiable."
+          : "Fieldwork is a reference application exploring offline field operations, branch-local persistence, and reliable synchronization.";
+        document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "light" ? "#f5f8fa" : "#07121a";
+        document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = words[el.dataset.i18n]; });
+        document.querySelectorAll("[data-i18n-attr]").forEach(el => {
+          el.dataset.i18nAttr.split(",").forEach(pair => {
+            const [attribute, key] = pair.split(":");
+            el.setAttribute(attribute, words[key]);
+          });
+        });
+        localStorage.setItem("fieldwork-language", language);
+        updateThemeLabel();
+      }
+      function updateThemeLabel() {
+        const light = root.dataset.theme === "light";
+        const words = translations[languageControl.value];
+        themeButton.setAttribute("aria-label", light ? words.switchDark : words.switchLight);
+        themeButton.querySelector("span").textContent = light ? words.darkMode : words.lightMode;
+        themeButton.firstChild.textContent = light ? "☾ " : "☀ ";
+      }
+      const storedLanguage = localStorage.getItem("fieldwork-language");
+      const storedTheme = localStorage.getItem("fieldwork-theme");
+      languageControl.value = storedLanguage === "es" ? "es" : "en";
+      root.dataset.theme = storedTheme === "light" ? "light" : "dark";
+      setLanguage(languageControl.value);
+      languageControl.addEventListener("change", event => setLanguage(event.target.value));
+      themeButton.addEventListener("click", () => {
+        root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+        localStorage.setItem("fieldwork-theme", root.dataset.theme);
+        document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "light" ? "#f5f8fa" : "#07121a";
+        updateThemeLabel();
+      });
+    </script>
   </body>
 </html>
