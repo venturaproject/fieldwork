@@ -7,6 +7,24 @@
 - `integration-tests`: Rust black-box runner for isolated Compose workflows;
   it uses Docker Compose and HTTP but is not part of the production services.
 
+## Synchronization command/query buses
+
+The outbox and inbox paths have a deliberately narrow CQRS slice. The agent's
+`SyncBus` exposes typed queries for pending operations and commands to confirm,
+reject, or re-sequence them. Receipt confirmation is idempotent locally: the
+outbox row must transition from `pending` before its work-order or inventory
+projection is updated.
+
+Central's `InboxBus` processes receive-operation commands, while its query
+returns the next sequence for an authenticated branch. Receive processing takes
+a branch-scoped PostgreSQL advisory lock, checks operation-ID deduplication
+before sequence uniqueness, and commits the receipt with the business effect.
+The query does not reserve a sequence, so a racing writer can still cause a
+conflict; agents keep operations pending and retry after re-sequencing.
+
+This is an in-process command/query boundary over SQLx, not a generic mediator
+framework, broker, event store, or full application-wide CQRS rewrite.
+
 The current contracts exchange JSON over HTTP. The central service uses
 `received_operations` as the durable inbox for the synchronization protocol.
 Idempotent receipt and business writes happen in one PostgreSQL transaction.
@@ -76,8 +94,11 @@ the count. The loop uses increasing backoff with simple jitter. Rejection state
 is stored in the local outbox and exposed on the work order.
 
 The protocol still needs hardening: clearer classification of transient errors,
-persisting attempts before each send, permanent per-branch sequence rules, and
-tests for mutation and reordering.
+persisting attempts before each send, and high-volume stress tests with
+simultaneous writers. The integration scenario launches eight competing central
+inbox requests on one sequence, then two simultaneous local writes; it verifies
+conflict responses, FIFO re-sequencing, and exactly one application per
+operation.
 
 ## Inventory and offline consumption
 

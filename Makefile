@@ -62,7 +62,7 @@ health: ## Check central and the three local agents
 faults: ## Start the development-only Toxiproxy container
 	$(COMPOSE) --profile faults up -d toxiproxy
 
-test-sync-response-loss: ## Test response-loss recovery and offline stock synchronization
+test-sync-response-loss: ## Test response loss, sequence contention, and offline stock sync
 	cargo run -p fieldwork-integration-tests
 
 clean-data: ## Stop the demo and DELETE its database and branch volumes

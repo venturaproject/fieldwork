@@ -194,6 +194,13 @@ responds with `outcome: duplicate`. Successful inventory operations can include
 consumption. Unsupported operations are recorded as rejected, and sequence
 conflicts return a client error.
 
+### `GET /api/v1/sync/sequence`
+
+Requires `x-fieldwork-agent-token`. The branch is derived from the credential.
+Returns `{"next_sequence": n}`, which follows the largest sequence already
+recorded by central for that branch. Agents query this after a sequence
+collision; this endpoint does not reserve the sequence.
+
 ### `GET /api/v1/work-orders`
 
 Lists up to 200 central work orders. The local agent API supports paginated

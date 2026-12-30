@@ -62,8 +62,14 @@ enforce this separation.
 Delivery is **at least once**. If the response is lost after commit, the agent
 may resend; the operation primary key prevents applying the receipt twice. This
 is not exactly-once delivery. `make test-sync-response-loss` verifies this
-behavior across an agent restart. Sequence conflicts and business rejections
-still need a more complete contract and integration tests.
+behavior across an agent restart. On a sequence collision, the agent queries
+central's next sequence and atomically re-sequences pending outbox operations in
+local FIFO order, then retries with stable operation IDs.
+
+The synchronization core uses a narrow in-process CQRS boundary: the agent's
+`SyncBus` separates outbox queries from state-changing commands, and central's
+`InboxBus` handles operation commands separately from sequence queries. These
+buses are application code, not a message broker.
 
 ## Inventory flow
 

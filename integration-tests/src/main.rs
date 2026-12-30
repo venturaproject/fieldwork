@@ -7,6 +7,7 @@ use std::{
     process::{Command, Output},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use uuid::Uuid;
 
 struct TestConfig {
     project: String,
@@ -15,6 +16,7 @@ struct TestConfig {
     central_url: String,
     test_subnet: String,
     admin_token: String,
+    agent_token: String,
     demo_email: String,
     demo_password: String,
 }
@@ -114,6 +116,7 @@ fn config() -> Result<TestConfig, String> {
         central_url: format!("http://127.0.0.1:{central_port}"),
         test_subnet,
         admin_token: "integration-central-admin".into(),
+        agent_token: "integration-agent-1".into(),
         demo_email: "operator@fieldwork.local".into(),
         demo_password: "local-demo-only".into(),
     })
@@ -148,6 +151,7 @@ fn compose(config: &TestConfig, args: &[&str], check: bool) -> Result<Output, St
         )
         .env("FIELDWORK_TEST_SUBNET", &config.test_subnet)
         .env("FIELDWORK_CENTRAL_ADMIN_TOKEN", &config.admin_token)
+        .env("FIELDWORK_AGENT_TOKEN_BRANCH_1", &config.agent_token)
         .env("FIELDWORK_DEMO_EMAIL", &config.demo_email)
         .env("FIELDWORK_DEMO_PASSWORD", &config.demo_password)
         .env("FIELDWORK_DEMO_NOTIFICATION", "false")
@@ -540,6 +544,170 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
     }
     println!(
         "PASS: agent restart preserved the outbox; retry confirmed exactly one central effect."
+    );
+
+    let agent_header = [("x-fieldwork-agent-token", config.agent_token.as_str())];
+    let (_, sequence_info, _) = request(
+        client,
+        &format!("{}/api/v1/sync/sequence", config.central_url),
+        Method::GET,
+        None,
+        None,
+        &agent_header,
+    )
+    .await?;
+    let collided_sequence = sequence_info["next_sequence"]
+        .as_i64()
+        .ok_or("central did not return its next operation sequence")?;
+    let mut external_writers = tokio::task::JoinSet::new();
+    for writer in 0..8 {
+        let client = client.clone();
+        let url = format!("{}/api/v1/sync/operations", config.central_url);
+        let agent_token = config.agent_token.clone();
+        let operation_id = Uuid::new_v4();
+        let work_order_id = Uuid::new_v4();
+        external_writers.spawn(async move {
+            let response = client
+                .post(url)
+                .header("x-fieldwork-agent-token", agent_token)
+                .json(&json!({
+                    "operation_id": operation_id,
+                    "branch_id": "branch-1",
+                    "sequence": collided_sequence,
+                    "operation_type": "work_order.created",
+                    "payload": {
+                        "work_order_id": work_order_id,
+                        "description": format!("Simultaneous inbox writer {writer}")
+                    }
+                }))
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((work_order_id.to_string(), response.status()))
+        });
+    }
+    let mut external_order_ids = Vec::new();
+    let mut accepted_external_order = None;
+    let mut sequence_conflicts = 0;
+    while let Some(joined) = external_writers.join_next().await {
+        let (work_order_id, status) =
+            joined.map_err(|error| format!("central writer task failed: {error}"))??;
+        external_order_ids.push(work_order_id.clone());
+        if status.is_success() {
+            if accepted_external_order.replace(work_order_id).is_some() {
+                return Err("multiple simultaneous operations accepted one sequence".into());
+            }
+        } else if status == StatusCode::CONFLICT {
+            sequence_conflicts += 1;
+        } else {
+            return Err(format!(
+                "simultaneous inbox writer returned unexpected {status}"
+            ));
+        }
+    }
+    if accepted_external_order.is_none() || sequence_conflicts != 7 {
+        return Err(format!(
+            "expected one accepted operation and seven sequence conflicts; got {} accepted and {sequence_conflicts} conflicts",
+            usize::from(accepted_external_order.is_some())
+        ));
+    }
+    for order_id in &external_order_ids {
+        let expected = if accepted_external_order.as_ref() == Some(order_id) {
+            (1, 1)
+        } else {
+            (0, 0)
+        };
+        if central_work_order_counts(config, order_id)? != expected {
+            return Err(format!(
+                "simultaneous inbox writer {order_id} did not have expected effect count {expected:?}"
+            ));
+        }
+    }
+
+    request(
+        client,
+        &format!("{}/proxies/central/toxics", config.proxy_admin_url),
+        Method::POST,
+        Some(json!({
+            "name": "hold-sequence-collision",
+            "type": "limit_data",
+            "stream": "upstream",
+            "toxicity": 1.0,
+            "attributes": {"bytes": 0}
+        })),
+        None,
+        &[],
+    )
+    .await?;
+    let mut local_writers = tokio::task::JoinSet::new();
+    for description in [
+        "First queued operation after sequence collision",
+        "Second queued operation after sequence collision",
+    ] {
+        let client = client.clone();
+        let url = format!("{}/api/v1/work-orders", config.agent_url);
+        let cookie = cookie.clone();
+        let description = description.to_owned();
+        local_writers.spawn(async move {
+            let (_, created, _) = request(
+                &client,
+                &url,
+                Method::POST,
+                Some(json!({"description": description})),
+                Some(&cookie),
+                &[],
+            )
+            .await?;
+            created["id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "queued work order response is missing id".to_owned())
+        });
+    }
+    let mut queued_ids = Vec::new();
+    while let Some(joined) = local_writers.join_next().await {
+        queued_ids.push(joined.map_err(|error| format!("local writer task failed: {error}"))??);
+    }
+    if queued_ids.len() != 2 || queued_ids[0] == queued_ids[1] {
+        return Err("simultaneous local writers did not create distinct work orders".into());
+    }
+    request(
+        client,
+        &format!(
+            "{}/proxies/central/toxics/hold-sequence-collision",
+            config.proxy_admin_url
+        ),
+        Method::DELETE,
+        None,
+        None,
+        &[],
+    )
+    .await?;
+    wait_until(
+        "colliding and subsequent local operations to be re-sequenced and confirmed",
+        Duration::from_secs(90),
+        || async {
+            for queued_id in &queued_ids {
+                if work_order(client, config, &cookie, queued_id)
+                    .await?
+                    .as_deref()
+                    != Some("confirmed")
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )
+    .await?;
+    if queued_ids
+        .iter()
+        .any(|order_id| central_work_order_counts(config, order_id).ok() != Some((1, 1)))
+    {
+        return Err("sequence recovery lost or duplicated a work-order effect".into());
+    }
+    println!(
+        "PASS: eight simultaneous central writers serialized a colliding sequence; two simultaneous local writers were re-sequenced and confirmed exactly once."
     );
 
     let admin_header = [("x-fieldwork-admin-token", config.admin_token.as_str())];

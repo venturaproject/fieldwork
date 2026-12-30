@@ -9,6 +9,8 @@
   operation without central connectivity.
 - The central service receives an operation and applies its business effect in
   the same PostgreSQL transaction.
+- The sync inbox/outbox uses a narrow in-process CQRS command/query bus; SQLx
+  remains the persistence adapter, with no broker or event sourcing.
 - Delivery is at least once with deduplication by stable ID; it is not exactly
   once.
 - Each branch has its own integer stock quota. Offline consumption uses the
@@ -23,20 +25,19 @@ isolation, persistence across restart, rejected work-order retry, and bounded
 listing. Notification delivery and read state are stored locally and are
 idempotent per event and user. Central tests cover per-agent credential
 handling. `make test-sync-response-loss` verifies a central commit with a lost
-receipt, an agent restart, and a retry that leaves one central effect. There is
-also integration coverage for offline inventory consumption across an agent
-restart and quota reduction. There is still no integration coverage under
-concurrent sequence conflicts. The schema stores outbox sequence numbers, but
-the domain does not yet enforce a complete ordering and conflict-resolution
-policy.
+receipt, an agent restart, and a retry that leaves one central effect. The Rust
+integration runner also launches eight simultaneous central inbox requests for
+one sequence and two simultaneous local writes, then verifies FIFO re-sequencing
+and one central effect per operation. It covers offline inventory consumption
+across an agent restart and quota reduction too. High-volume simultaneous-writer
+stress testing remains outstanding.
 
 ## Planned evolution
 
-1. Define and test the outbox sequence-conflict policy.
-2. Extract domain and use cases from HTTP/SQL adapters.
-3. Instrument OpenTelemetry and Jaeger.
-4. Add inventory catalog/quota management to the UI and broaden stock
-   concurrency tests.
+1. Add catalog/quota management UI and inventory concurrency tests.
+2. Stress-test simultaneous sync writers and sequence re-sequencing.
+3. Extract further domain/use-case boundaries where behavior justifies it.
+4. Instrument OpenTelemetry and Jaeger.
 
-Do not introduce Kafka, Kubernetes, event sourcing, or full CQRS without a
-demonstrated need.
+Do not introduce Kafka, Kubernetes, event sourcing, or expand CQRS beyond the
+sync boundary without a demonstrated need.

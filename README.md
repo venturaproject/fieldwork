@@ -130,12 +130,13 @@ consumption with an outbox, and sync that preserves offline consumption when a
 quota was reduced. Branch operators can consume from the Stock page; catalog
 and quota setup uses the central admin API.
 
-Not implemented or not yet verified: a complete sequence-conflict resolution
-workflow and interactive fault controls. The isolated integration test covers
-lost receipts, agent restart, and offline stock consumption; broader automated
-end-to-end coverage is still outstanding. The central administration proxy
-still uses a separate shared admin token. Local login should not be treated as
-production-grade authentication.
+Not implemented or not yet verified: interactive fault controls and
+high-volume simultaneous-writer stress testing. The isolated Rust integration
+runner covers lost receipts, eight competing central inbox requests, concurrent
+local writes, sequence-collision recovery, agent restart, and offline stock
+consumption. The central administration proxy still uses a separate shared
+admin token. Local login should not be treated as production-grade
+authentication.
 
 ## Documentation
 

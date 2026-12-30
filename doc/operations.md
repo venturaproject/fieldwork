@@ -65,13 +65,17 @@ the operation is pending, removes the toxic, retries synchronization, and
 verifies that the local operation is confirmed while PostgreSQL contains
 exactly one work order and receipt.
 
-The same isolated run also tests inventory: it caches a branch quota, blocks
+The same isolated run launches eight simultaneous central inbox requests against
+one branch sequence and verifies that central accepts one and rejects the other
+seven as conflicts. It also queues two simultaneous local writes, removes the
+collision, and verifies that the agent re-sequences and confirms both without
+loss or duplicate effects. The inventory scenario caches a branch quota, blocks
 agent-to-central traffic, records consumption locally, restarts the agent,
-reduces the central quota, then reconnects and verifies that the consumption is
-preserved and marked over quota. The test removes its isolated containers,
-network, and database volumes. It keeps dedicated Cargo registry and target
-volumes to make subsequent runs faster. It does not test concurrent sequence
-conflicts.
+reduces the central quota, then reconnects and verifies that consumption is
+preserved and marked over quota. This is bounded concurrency coverage, not a
+high-volume stress test. The runner removes its isolated containers, network,
+and database volumes; dedicated Cargo registry and target volumes are retained
+for faster subsequent runs.
 
 ## Initial inventory setup
 

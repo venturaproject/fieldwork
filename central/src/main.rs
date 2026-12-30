@@ -12,6 +12,8 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::collections::HashMap;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+mod inbox_bus;
+use inbox_bus::{InboxBus, InboxCommand, InboxQuery, Operation, Receipt};
 
 #[derive(Clone)]
 struct AppState {
@@ -47,22 +49,6 @@ struct RegisterBranch {
     name: String,
     city: String,
     code: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Operation {
-    operation_id: Uuid,
-    branch_id: String,
-    sequence: i64,
-    operation_type: String,
-    payload: serde_json::Value,
-}
-
-#[derive(Serialize)]
-struct Receipt {
-    operation_id: Uuid,
-    outcome: &'static str,
-    detail: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/api/v1/branches/register", post(register_branch))
         .route("/api/v1/sync/operations", post(receive_operation))
+        .route("/api/v1/sync/sequence", get(next_operation_sequence))
         .route("/api/v1/work-orders", get(list_work_orders))
         .route("/api/v1/inventory", get(list_branch_inventory))
         .route(
@@ -1565,177 +1552,24 @@ async fn receive_operation(
     Json(op): Json<Operation>,
 ) -> Result<Json<Receipt>, (StatusCode, String)> {
     let authenticated_branch = require_agent_branch(&state, &headers, &op.branch_id)?;
-    let provisioned: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM branches WHERE id = $1 AND provisioned = TRUE)",
-    )
-    .bind(&authenticated_branch)
-    .fetch_one(&state.db)
+    let bus = InboxBus::new(state.db.clone());
+    bus.command(InboxCommand::ReceiveOperation {
+        authenticated_branch,
+        operation: op,
+    })
     .await
-    .map_err(internal)?;
-    if !provisioned {
-        return Err((StatusCode::GONE, "Branch is no longer registered".into()));
-    }
-    let mut tx = state.db.begin().await.map_err(internal)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(&authenticated_branch)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-    let previous = sqlx::query_as::<_, (String, String)>(
-        "SELECT outcome, detail FROM received_operations WHERE operation_id = $1",
-    )
-    .bind(op.operation_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if let Some((outcome, detail)) = previous {
-        tx.commit().await.map_err(internal)?;
-        return Ok(Json(Receipt {
-            operation_id: op.operation_id,
-            outcome: "duplicate",
-            detail: if detail.is_empty() && outcome == "accepted" {
-                "applied".into()
-            } else if detail.is_empty() {
-                outcome
-            } else {
-                detail
-            },
-        }));
-    }
-    let sequence_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM received_operations WHERE branch_id = $1 AND sequence = $2)",
-    )
-    .bind(&authenticated_branch)
-    .bind(op.sequence)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    if sequence_exists {
-        return Err((
-            StatusCode::CONFLICT,
-            "Sequence already used by another operation".into(),
-        ));
-    }
+    .map(Json)
+}
 
-    let outcome = if op.operation_type == "work_order.created" {
-        let id = op
-            .payload
-            .get("work_order_id")
-            .and_then(|v| v.as_str())
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "missing work_order_id".into(),
-            ))?;
-        let description = op
-            .payload
-            .get("description")
-            .and_then(|v| v.as_str())
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "missing description".into(),
-            ))?;
-        sqlx::query(
-            "INSERT INTO work_orders (id, branch_id, description, source_sequence) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(Uuid::parse_str(id).map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "invalid work_order_id".into()))?)
-        .bind(&op.branch_id)
-        .bind(description)
-        .bind(op.sequence)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
-        "applied"
-    } else if op.operation_type == "inventory.consumed" {
-        let consumption_id = op
-            .payload
-            .get("consumption_id")
-            .and_then(|v| v.as_str())
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "missing or invalid consumption_id".into(),
-            ))?;
-        let item_id = op
-            .payload
-            .get("item_id")
-            .and_then(|v| v.as_str())
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "missing or invalid item_id".into(),
-            ))?;
-        let quantity = op
-            .payload
-            .get("quantity")
-            .and_then(|v| v.as_i64())
-            .filter(|quantity| *quantity > 0)
-            .ok_or((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "quantity must be a positive integer".into(),
-            ))?;
-        let item_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inventory_items WHERE id = $1)")
-                .bind(item_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(internal)?;
-        if !item_exists {
-            sqlx::query(
-                "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,'rejected',$6)",
-            ).bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind("inventory item is unavailable")
-             .execute(&mut *tx).await.map_err(internal)?;
-            tx.commit().await.map_err(internal)?;
-            return Ok(Json(Receipt {
-                operation_id: op.operation_id,
-                outcome: "rejected",
-                detail: "inventory item is unavailable".into(),
-            }));
-        }
-        let quota: i64 = sqlx::query_scalar(
-            "SELECT quota FROM branch_inventory_quotas WHERE branch_id = $1 AND item_id = $2",
-        )
-        .bind(&authenticated_branch)
-        .bind(item_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal)?
-        .unwrap_or(0);
-        let consumed: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM inventory_consumptions WHERE branch_id = $1 AND item_id = $2",
-        ).bind(&authenticated_branch).bind(item_id).fetch_one(&mut *tx).await.map_err(internal)?;
-        sqlx::query(
-            "INSERT INTO inventory_consumptions (id, branch_id, item_id, quantity, source_sequence) VALUES ($1,$2,$3,$4,$5)",
-        ).bind(consumption_id).bind(&authenticated_branch).bind(item_id).bind(quantity).bind(op.sequence)
-         .execute(&mut *tx).await.map_err(internal)?;
-        if consumed.saturating_add(quantity) > quota {
-            "applied_over_quota"
-        } else {
-            "applied"
-        }
-    } else {
-        sqlx::query(
-            "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,'rejected',$6)",
-        ).bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind("unsupported operation type")
-         .execute(&mut *tx).await.map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
-        return Ok(Json(Receipt {
-            operation_id: op.operation_id,
-            outcome: "rejected",
-            detail: "unsupported operation type".into(),
-        }));
-    };
-
-    sqlx::query(
-        "INSERT INTO received_operations (operation_id, branch_id, sequence, operation_type, payload, outcome, detail) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-    )
-    .bind(op.operation_id).bind(&op.branch_id).bind(op.sequence).bind(&op.operation_type).bind(&op.payload).bind("accepted").bind(outcome)
-    .execute(&mut *tx).await.map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
-    Ok(Json(Receipt {
-        operation_id: op.operation_id,
-        outcome: "accepted",
-        detail: outcome.into(),
-    }))
+async fn next_operation_sequence(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let branch_id = require_agent_token(&state, &headers)?;
+    let next_sequence = InboxBus::new(state.db.clone())
+        .query(InboxQuery::NextSequence { branch_id })
+        .await?;
+    Ok(Json(serde_json::json!({ "next_sequence": next_sequence })))
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

@@ -8,13 +8,16 @@ use axum::{
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use sqlx::SqliteConnection;
 use sqlx::{
-    SqliteConnection, SqlitePool,
+    SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use std::{str::FromStr, time::Duration};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+mod sync_bus;
 
 #[derive(Clone)]
 struct AppState {
@@ -2701,18 +2704,20 @@ fn rand_jitter() -> u64 {
 }
 
 async fn sync_pending(state: &AppState) -> Result<usize, String> {
-    let rows = sqlx::query_as::<_, (String, i64, String, String)>(
-        "SELECT operation_id, sequence, operation_type, payload FROM outbox WHERE status = 'pending' ORDER BY sequence LIMIT 50",
-    ).fetch_all(&state.db).await.map_err(|e| e.to_string())?;
+    let bus = sync_bus::SyncBus::new(state.db.clone());
+    let rows = bus
+        .query(sync_bus::SyncQuery::PendingOperations { limit: 50 })
+        .await?;
     let mut confirmed = 0;
-    for (operation_id, sequence, operation_type, payload) in rows {
+    for row in rows {
+        let operation_id = row.operation_id;
         let id = Uuid::parse_str(&operation_id).map_err(|e| e.to_string())?;
         let op = Operation {
             operation_id: id,
             branch_id: state.branch_id.clone(),
-            sequence,
-            operation_type,
-            payload: serde_json::from_str(&payload).map_err(|e| e.to_string())?,
+            sequence: row.sequence,
+            operation_type: row.operation_type,
+            payload: serde_json::from_str(&row.payload).map_err(|e| e.to_string())?,
         };
         let response = state
             .client
@@ -2732,6 +2737,8 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
+            let sequence_conflict =
+                status == StatusCode::CONFLICT && body.contains("Sequence already used");
             let message = if body.is_empty() {
                 format!("central returned {status}")
             } else {
@@ -2742,12 +2749,22 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
                 &operation_id,
                 &message,
                 status.is_client_error()
+                    && !sequence_conflict
                     && !matches!(
                         status,
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
                     ),
             )
             .await?;
+            if sequence_conflict {
+                rebase_pending_sequences(state).await?;
+                tracing::warn!(
+                    branch_id = %state.branch_id,
+                    operation_id = %operation_id,
+                    "central sequence collision; pending operations were re-sequenced"
+                );
+                return Ok(confirmed);
+            }
             if matches!(
                 status,
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
@@ -2774,21 +2791,10 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
         let rejected = receipt.outcome == "rejected"
             || (receipt.outcome == "duplicate" && receipt.detail != "applied");
         if accepted {
-            let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
-            sqlx::query("UPDATE outbox SET status = 'confirmed', attempts = attempts + 1, last_error = NULL WHERE operation_id = ?").bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-            sqlx::query("UPDATE work_orders SET sync_status = 'confirmed', sync_error = NULL WHERE id = (SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?)").bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-            sqlx::query(
-                "UPDATE inventory_consumptions SET sync_status='confirmed'
-                 WHERE id=(SELECT json_extract(payload,'$.consumption_id') FROM outbox WHERE operation_id=?)",
-            ).bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-            sqlx::query(
-                "UPDATE inventory_cache SET consumed=consumed + COALESCE((
-                    SELECT json_extract(outbox.payload,'$.quantity') FROM outbox
-                    WHERE outbox.operation_id=?
-                 ),0)
-                 WHERE item_id=(SELECT json_extract(outbox.payload,'$.item_id') FROM outbox WHERE outbox.operation_id=?)",
-            ).bind(&operation_id).bind(&operation_id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
-            tx.commit().await.map_err(|e| e.to_string())?;
+            bus.command(sync_bus::SyncCommand::ConfirmOperation {
+                operation_id: operation_id.clone(),
+            })
+            .await?;
             confirmed += 1;
         } else if rejected {
             let reason = if receipt.detail.is_empty() {
@@ -2796,36 +2802,12 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
             } else {
                 receipt.detail
             };
-            let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
-            sqlx::query("UPDATE outbox SET status = 'rejected', attempts = attempts + 1, last_error = ? WHERE operation_id = ?")
-                .bind(&reason)
-                .bind(&operation_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            sqlx::query("UPDATE work_orders SET sync_status = 'rejected', sync_error = ? WHERE id = (SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?)")
-                .bind(&reason)
-                .bind(&operation_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            let work_order_id: Option<String> = sqlx::query_scalar(
-                "SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?",
-            )
-            .bind(&operation_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-            insert_branch_notification(
-                &mut tx,
-                &format!("sync-rejected:{operation_id}"),
-                "work_order.sync_rejected",
-                work_order_id.as_deref(),
-                Some(&reason),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            tx.commit().await.map_err(|e| e.to_string())?;
+            bus.command(sync_bus::SyncCommand::RecordFailure {
+                operation_id,
+                message: reason,
+                rejected: true,
+            })
+            .await?;
         } else {
             let message = format!("unknown central receipt outcome: {}", receipt.outcome);
             record_sync_failure(state, &operation_id, &message, false).await?;
@@ -2835,55 +2817,53 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
     Ok(confirmed)
 }
 
+async fn rebase_pending_sequences(state: &AppState) -> Result<(), String> {
+    let response = state
+        .client
+        .get(format!("{}/api/v1/sync/sequence", state.central_url))
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
+        .send()
+        .await
+        .map_err(|error| format!("could not read central sequence: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "central sequence lookup returned {}",
+            response.status()
+        ));
+    }
+    let sequence_response: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("invalid central sequence response: {error}"))?;
+    let central_next = sequence_response
+        .get("next_sequence")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|sequence| *sequence > 0)
+        .ok_or_else(|| "central sequence response has no valid next_sequence".to_owned())?;
+
+    sync_bus::SyncBus::new(state.db.clone())
+        .command(sync_bus::SyncCommand::RebasePending {
+            central_next_sequence: central_next,
+        })
+        .await
+}
+
 async fn record_sync_failure(
     state: &AppState,
     operation_id: &str,
     message: &str,
     rejected: bool,
 ) -> Result<(), String> {
-    let mut tx = state.db.begin().await.map_err(|error| error.to_string())?;
-    sqlx::query(
-        "UPDATE outbox SET status = CASE WHEN ? THEN 'rejected' ELSE status END,
-         attempts = attempts + 1, last_error = ? WHERE operation_id = ?",
-    )
-    .bind(rejected)
-    .bind(message)
-    .bind(operation_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| error.to_string())?;
-    sqlx::query(
-        "UPDATE work_orders
-         SET sync_status = CASE WHEN ? THEN 'rejected' ELSE sync_status END, sync_error = ?
-         WHERE id = (SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?)",
-    )
-    .bind(rejected)
-    .bind(message)
-    .bind(operation_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| error.to_string())?;
-    if rejected {
-        let work_order_id: Option<String> = sqlx::query_scalar(
-            "SELECT json_extract(payload, '$.work_order_id') FROM outbox WHERE operation_id = ?",
-        )
-        .bind(operation_id)
-        .fetch_optional(&mut *tx)
+    sync_bus::SyncBus::new(state.db.clone())
+        .command(sync_bus::SyncCommand::RecordFailure {
+            operation_id: operation_id.to_owned(),
+            message: message.to_owned(),
+            rejected,
+        })
         .await
-        .map_err(|error| error.to_string())?;
-        insert_branch_notification(
-            &mut tx,
-            &format!("sync-rejected:{operation_id}"),
-            "work_order.sync_rejected",
-            work_order_id.as_deref(),
-            Some(message),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    }
-    tx.commit().await.map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 async fn insert_branch_notification(
     connection: &mut SqliteConnection,
     event_key: &str,
