@@ -13,6 +13,9 @@ pub(crate) enum SyncQuery {
 }
 
 pub(crate) enum SyncCommand {
+    MarkSent {
+        operation_id: String,
+    },
     ConfirmOperation {
         operation_id: String,
     },
@@ -40,7 +43,7 @@ impl SyncBus {
             SyncQuery::PendingOperations { limit } => {
                 sqlx::query_as::<_, (String, i64, String, String)>(
                     "SELECT operation_id, sequence, operation_type, payload
-                     FROM outbox WHERE status='pending' ORDER BY sequence LIMIT ?",
+                     FROM outbox WHERE status IN ('pending','sending') ORDER BY sequence LIMIT ?",
                 )
                 .bind(limit.clamp(1, 200))
                 .fetch_all(&self.db)
@@ -64,11 +67,33 @@ impl SyncBus {
 
     pub async fn command(&self, command: SyncCommand) -> Result<(), String> {
         match command {
+            SyncCommand::MarkSent { operation_id } => {
+                let mut tx = self.db.begin().await.map_err(|error| error.to_string())?;
+                sqlx::query(
+                    "UPDATE outbox SET status='sending', attempts=attempts+1,
+                     last_attempt_at=CURRENT_TIMESTAMP
+                     WHERE operation_id=? AND status IN ('pending','sending')",
+                )
+                .bind(&operation_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+                sqlx::query(
+                    "UPDATE work_orders SET sync_status='sending'
+                     WHERE id=(SELECT json_extract(payload,'$.work_order_id')
+                               FROM outbox WHERE operation_id=?) AND sync_status<>'rejected'",
+                )
+                .bind(&operation_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+                tx.commit().await.map_err(|error| error.to_string())
+            }
             SyncCommand::ConfirmOperation { operation_id } => {
                 let mut tx = self.db.begin().await.map_err(|error| error.to_string())?;
                 let updated = sqlx::query(
-                    "UPDATE outbox SET status='confirmed', attempts=attempts+1, last_error=NULL
-                     WHERE operation_id=? AND status='pending'",
+                    "UPDATE outbox SET status='confirmed', last_error=NULL
+                     WHERE operation_id=? AND status IN ('pending','sending')",
                 )
                 .bind(&operation_id)
                 .execute(&mut *tx)
@@ -118,8 +143,8 @@ impl SyncBus {
             } => {
                 let mut tx = self.db.begin().await.map_err(|error| error.to_string())?;
                 sqlx::query(
-                    "UPDATE outbox SET status=CASE WHEN ? THEN 'rejected' ELSE status END,
-                     attempts=attempts+1, last_error=? WHERE operation_id=?",
+                    "UPDATE outbox SET status=CASE WHEN ? THEN 'rejected' ELSE 'pending' END,
+                     last_error=? WHERE operation_id=?",
                 )
                 .bind(rejected)
                 .bind(&message)
@@ -129,7 +154,7 @@ impl SyncBus {
                 .map_err(|error| error.to_string())?;
                 sqlx::query(
                     "UPDATE work_orders
-                     SET sync_status=CASE WHEN ? THEN 'rejected' ELSE sync_status END,
+                      SET sync_status=CASE WHEN ? THEN 'rejected' ELSE 'pending' END,
                          sync_error=?
                      WHERE id=(SELECT json_extract(payload,'$.work_order_id')
                                FROM outbox WHERE operation_id=?)",
@@ -234,8 +259,9 @@ mod tests {
                 operation_type TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 status TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 last_error TEXT,
+                 last_attempt_at TEXT,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -309,6 +335,11 @@ mod tests {
             .await
             .expect("seed inventory cache");
 
+        bus.command(SyncCommand::MarkSent {
+            operation_id: "pending-a".into(),
+        })
+        .await
+        .expect("record send attempt");
         for _ in 0..2 {
             bus.command(SyncCommand::ConfirmOperation {
                 operation_id: "pending-a".into(),

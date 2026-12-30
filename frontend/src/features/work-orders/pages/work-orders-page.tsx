@@ -60,7 +60,7 @@ export default function WorkOrdersPage({ branch }: { branch: Branch }) {
     onError: () => toast.error(t("workOrderCreateFailed")),
   });
   const retry = useMutation({
-    mutationFn: (id: string) => retryWorkOrder(branch, id),
+    mutationFn: ({ id, reason }: { id: string; reason: string }) => retryWorkOrder(branch, id, reason),
     onSuccess: async () => {
       toast.success(t("workOrderRetryQueued"));
       await queryClient.invalidateQueries({ queryKey: workOrdersKey(branch.id) });
@@ -112,7 +112,13 @@ export default function WorkOrdersPage({ branch }: { branch: Branch }) {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-52">
             {row.original.sync_status === "rejected" && (
-              <DropdownMenuItem disabled={retry.isPending} onSelect={() => retry.mutate(row.original.id)}>
+              <DropdownMenuItem
+                disabled={retry.isPending}
+                onSelect={() => {
+                  const reason = window.prompt(t("syncDecisionReasonPlaceholder"));
+                  if (reason?.trim()) retry.mutate({ id: row.original.id, reason: reason.trim() });
+                }}
+              >
                 <RefreshCw className="mr-2 size-4" />{t("retryRejected")}
               </DropdownMenuItem>
             )}
@@ -121,7 +127,7 @@ export default function WorkOrdersPage({ branch }: { branch: Branch }) {
         </DropdownMenu>
       ),
     },
-  ], [branch.id, branch.name, t]);
+  ], [branch.id, branch.name, retry, t]);
   const table = useReactTable({
     data: orders.data ?? [],
     columns,

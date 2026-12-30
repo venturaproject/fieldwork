@@ -85,24 +85,16 @@ export default function GlobalIdentitiesPage({ branch }: { branch: Branch }) {
     setName(item?.name ?? "");
     setEmail(item?.email ?? "");
     setPassword("");
+    const branchRoles = branchStatuses.data?.find((status) => status.id === branch.id)?.roles ?? [];
     setMemberships(item?.memberships.map((membership) => ({
       branch_id: membership.branch_id,
       roles: [...membership.roles],
-    })) ?? []);
+    })) ?? [{
+      branch_id: branch.id,
+      roles: branchRoles.includes("branch_operator") ? ["branch_operator"] : branchRoles.slice(0, 1),
+    }]);
     setFormError("");
     setEditor({ item });
-  }
-
-  function toggleBranch(branchId: string, checked: boolean) {
-    const status = branchStatuses.data?.find((item) => item.id === branchId);
-    setMemberships((current) => {
-      if (!checked) return current.filter((item) => item.branch_id !== branchId);
-      if (current.some((item) => item.branch_id === branchId)) return current;
-      const defaultRole = status?.roles.includes("branch_operator")
-        ? "branch_operator"
-        : status?.roles[0];
-      return [...current, { branch_id: branchId, roles: defaultRole ? [defaultRole] : [] }];
-    });
   }
 
   function toggleRole(branchId: string, role: string, checked: boolean) {
@@ -130,7 +122,10 @@ export default function GlobalIdentitiesPage({ branch }: { branch: Branch }) {
     }
   }
 
-  const availableBranches = branchStatuses.data?.filter((item) => item.enabled && item.provisioned) ?? [];
+  const currentBranchStatus = branchStatuses.data?.find((item) => item.id === branch.id);
+  const availableBranches = currentBranchStatus?.enabled && currentBranchStatus.provisioned
+    ? [currentBranchStatus]
+    : [];
   const formatDate = (value: string) => new Intl.DateTimeFormat(language, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -192,7 +187,7 @@ export default function GlobalIdentitiesPage({ branch }: { branch: Branch }) {
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t("globalIdentities")}</h1>
-          <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t("globalIdentitiesDescription")}</p>
+          <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t("branchIdentityScopeHint")} {branch.name}.</p>
         </div>
         <Button onClick={() => openEditor(null)} disabled={!availableBranches.length}>
           <Plus className="size-4" />{t("addGlobalIdentity")}
@@ -266,16 +261,17 @@ export default function GlobalIdentitiesPage({ branch }: { branch: Branch }) {
           <div className="grid gap-4 py-2">
             <div className="grid gap-2">
               <Label htmlFor="global-name">{t("name")}</Label>
-              <Input id="global-name" value={name} onChange={(event) => setName(event.target.value)} />
+              <Input id="global-name" value={name} disabled={Boolean(editor?.item?.has_other_memberships)} onChange={(event) => setName(event.target.value)} />
             </div>
             <div className="grid gap-2">
               <Label htmlFor="global-email">{t("email")}</Label>
-              <Input id="global-email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} />
+              <Input id="global-email" type="email" value={email} disabled={Boolean(editor?.item?.has_other_memberships)} onChange={(event) => setEmail(event.target.value)} />
             </div>
             <div className="grid gap-2">
               <Label htmlFor="global-password">{t(editor?.item ? "newPasswordOptional" : "password")}</Label>
-              <Input id="global-password" type="password" autoComplete="new-password" maxLength={256} value={password} onChange={(event) => setPassword(event.target.value)} />
+              <Input id="global-password" type="password" autoComplete="new-password" maxLength={256} value={password} disabled={Boolean(editor?.item?.has_other_memberships)} onChange={(event) => setPassword(event.target.value)} />
             </div>
+            {editor?.item?.has_other_memberships && <p className="text-xs text-muted-foreground">{t("sharedIdentityProfileHint")}</p>}
             <div className="grid gap-2">
               <Label>{t("branchMemberships")}</Label>
               <p className="text-xs text-muted-foreground">{t("membershipRoleHint")}</p>
@@ -284,7 +280,7 @@ export default function GlobalIdentitiesPage({ branch }: { branch: Branch }) {
                 return (
                   <div key={item.id} className="rounded-md border p-3">
                     <div className="flex items-center gap-2">
-                      <Checkbox id={`membership-${item.id}`} checked={Boolean(membership)} onCheckedChange={(checked) => toggleBranch(item.id, checked === true)} />
+                      <Checkbox id={`membership-${item.id}`} checked={Boolean(membership)} disabled />
                       <Label htmlFor={`membership-${item.id}`} className="font-medium">{item.name}</Label>
                       <Badge variant={item.online ? "secondary" : "outline"} className="ml-auto">{item.online ? t("branchOnline") : t("branchOffline")}</Badge>
                     </div>

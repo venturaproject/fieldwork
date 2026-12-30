@@ -18,7 +18,7 @@ use inbox_bus::{InboxBus, InboxCommand, InboxQuery, Operation, Receipt};
 #[derive(Clone)]
 struct AppState {
     db: PgPool,
-    admin_token: String,
+    superadmin_token_hash: [u8; 32],
     agent_tokens: HashMap<String, Vec<u8>>,
 }
 
@@ -164,6 +164,7 @@ struct IdentityAdminRecord {
     name: String,
     memberships: Vec<IdentityMembershipInput>,
     created_at: String,
+    has_other_memberships: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,10 +200,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&url)
         .await?;
     sqlx::migrate!("./migrations").run(&db).await?;
+    let production =
+        std::env::var("FIELDWORK_ENV").unwrap_or_else(|_| "production".into()) == "production";
+    let superadmin_token = match std::env::var("CENTRAL_SUPERADMIN_TOKEN") {
+        Ok(token) => token,
+        Err(_) if !production => "fieldwork-local-central-superadmin".into(),
+        Err(_) => return Err("CENTRAL_SUPERADMIN_TOKEN must be configured in production".into()),
+    };
+    if production && superadmin_token.len() < 32 {
+        return Err("CENTRAL_SUPERADMIN_TOKEN must be at least 32 characters in production".into());
+    }
     let state = AppState {
         db,
-        admin_token: std::env::var("CENTRAL_ADMIN_TOKEN")
-            .unwrap_or_else(|_| "fieldwork-local-central-admin".into()),
+        superadmin_token_hash: Sha256::digest(superadmin_token.as_bytes()).into(),
         agent_tokens: parse_agent_tokens(
             &std::env::var("FIELDWORK_AGENT_TOKENS").unwrap_or_else(|_| {
                 "branch-1=fieldwork-local-agent-1,branch-2=fieldwork-local-agent-2,branch-3=fieldwork-local-agent-3".into()
@@ -421,7 +431,7 @@ async fn list_global_identities(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<IdentityAdminRecord>>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     let rows = sqlx::query_as::<
         _,
         (
@@ -431,20 +441,26 @@ async fn list_global_identities(
             String,
             Option<String>,
             Option<serde_json::Value>,
+            bool,
         ),
     >(
         "SELECT u.id, u.email, u.name,
                 to_char(u.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
-                m.branch_id, m.roles
+                 m.branch_id, m.roles,
+                 ($1::text IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM identity_memberships other
+                    WHERE other.user_id=u.id AND other.branch_id<>$1))
          FROM identity_users u
-         LEFT JOIN identity_memberships m ON m.user_id = u.id
+         JOIN identity_memberships m ON m.user_id = u.id
+              AND ($1::text IS NULL OR m.branch_id=$1)
          ORDER BY u.email, m.branch_id",
     )
+    .bind(branch_scope)
     .fetch_all(&state.db)
     .await
     .map_err(internal)?;
     let mut identities: Vec<IdentityAdminRecord> = Vec::new();
-    for (id, email, name, created_at, branch_id, roles) in rows {
+    for (id, email, name, created_at, branch_id, roles, has_other_memberships) in rows {
         if identities.last().is_none_or(|record| record.id != id) {
             identities.push(IdentityAdminRecord {
                 id,
@@ -452,6 +468,7 @@ async fn list_global_identities(
                 name,
                 memberships: Vec::new(),
                 created_at,
+                has_other_memberships,
             });
         }
         if let (Some(branch_id), Some(roles)) = (branch_id, roles)
@@ -471,9 +488,9 @@ async fn create_global_identity(
     headers: HeaderMap,
     Json(input): Json<IdentityAdminCreate>,
 ) -> Result<(StatusCode, Json<IdentityAdminRecord>), (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     validate_global_identity(&input.email, &input.name, Some(&input.password))?;
-    validate_memberships(&state, &input.memberships).await?;
+    validate_scoped_memberships(&state, &input.memberships, branch_scope.as_deref()).await?;
     let email = input.email.trim().to_lowercase();
     let name = input.name.trim().to_owned();
     let salt = SaltString::generate(&mut OsRng);
@@ -482,6 +499,71 @@ async fn create_global_identity(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .to_string();
     let mut tx = state.db.begin().await.map_err(internal)?;
+    if let Some(branch_id) = branch_scope.as_deref() {
+        let existing: Option<(i64, String, i64)> = sqlx::query_as(
+            "SELECT u.id, u.name,
+                    (SELECT COUNT(*) FROM identity_memberships m WHERE m.user_id=u.id)
+             FROM identity_users u WHERE u.email=$1",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if let Some((user_id, existing_name, membership_count)) = existing {
+            if existing_name != name {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "The email already belongs to an identity with a different name".into(),
+                ));
+            }
+            let already_member: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1 AND branch_id=$2)",
+            )
+            .bind(user_id)
+            .bind(branch_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+            if already_member {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Identity already belongs to this branch".into(),
+                ));
+            }
+            let membership = &input.memberships[0];
+            sqlx::query(
+                "INSERT INTO identity_memberships (user_id, branch_id, roles)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(user_id)
+            .bind(branch_id)
+            .bind(serde_json::json!(membership.roles))
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            record_identity_audit_tx(
+                &mut tx,
+                "identity.membership.added",
+                audit_actor_email(&headers),
+                Some(branch_id),
+                Some(&email),
+                serde_json::json!({ "roles": membership.roles }),
+            )
+            .await?;
+            tx.commit().await.map_err(internal)?;
+            return Ok((
+                StatusCode::CREATED,
+                Json(IdentityAdminRecord {
+                    id: user_id,
+                    email,
+                    name: existing_name,
+                    memberships: input.memberships,
+                    created_at: String::new(),
+                    has_other_memberships: membership_count > 0,
+                }),
+            ));
+        }
+    }
     let user = sqlx::query_as::<_, (i64, String)>(
         "INSERT INTO identity_users (email, name, password_hash)
          VALUES ($1, $2, $3)
@@ -515,7 +597,9 @@ async fn create_global_identity(
         &mut tx,
         "identity.created",
         audit_actor_email(&headers),
-        audit_actor_branch(&headers),
+        branch_scope
+            .as_deref()
+            .or_else(|| audit_actor_branch(&headers)),
         Some(&email),
         serde_json::json!({ "memberships": input.memberships }),
     )
@@ -529,6 +613,7 @@ async fn create_global_identity(
             name,
             memberships: input.memberships,
             created_at: user.1,
+            has_other_memberships: false,
         }),
     ))
 }
@@ -538,12 +623,63 @@ async fn update_global_identity(
     headers: HeaderMap,
     Json(input): Json<IdentityAdminUpdate>,
 ) -> Result<Json<IdentityAdminRecord>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     validate_global_identity(&input.email, &input.name, input.password.as_deref())?;
-    validate_memberships(&state, &input.memberships).await?;
+    validate_scoped_memberships(&state, &input.memberships, branch_scope.as_deref()).await?;
     let id = input.id;
     let email = input.email.trim().to_lowercase();
     let name = input.name.trim().to_owned();
+    if let Some(branch_id) = branch_scope.as_deref() {
+        let existing_branch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1 AND branch_id=$2)",
+        )
+        .bind(id)
+        .bind(branch_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(internal)?;
+        if !existing_branch {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Identity not found in this branch".into(),
+            ));
+        }
+    }
+    let current_profile: Option<(String, String)> =
+        sqlx::query_as("SELECT email, name FROM identity_users WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(internal)?;
+    let current_profile =
+        current_profile.ok_or((StatusCode::NOT_FOUND, "Identity not found".into()))?;
+    let other_memberships = if let Some(branch_id) = branch_scope.as_deref() {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1 AND branch_id<>$2)",
+        )
+        .bind(id)
+        .bind(branch_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(internal)?
+    } else {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1)")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(internal)?
+    };
+    if branch_scope.is_some()
+        && other_memberships
+        && (input.email.trim() != current_profile.0
+            || input.name.trim() != current_profile.1
+            || input.password.is_some())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Shared identity credentials must be changed by a central administrator".into(),
+        ));
+    }
     let new_hash = input
         .password
         .as_ref()
@@ -577,11 +713,20 @@ async fn update_global_identity(
         }
     })?
     .ok_or((StatusCode::NOT_FOUND, "Identity not found".into()))?;
-    sqlx::query("DELETE FROM identity_memberships WHERE user_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+    if let Some(branch_id) = branch_scope.as_deref() {
+        sqlx::query("DELETE FROM identity_memberships WHERE user_id = $1 AND branch_id = $2")
+            .bind(id)
+            .bind(branch_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    } else {
+        sqlx::query("DELETE FROM identity_memberships WHERE user_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
     for membership in &input.memberships {
         sqlx::query(
             "INSERT INTO identity_memberships (user_id, branch_id, roles)
@@ -598,7 +743,9 @@ async fn update_global_identity(
         &mut tx,
         "identity.updated",
         audit_actor_email(&headers),
-        audit_actor_branch(&headers),
+        branch_scope
+            .as_deref()
+            .or_else(|| audit_actor_branch(&headers)),
         Some(&email),
         serde_json::json!({
             "memberships": input.memberships,
@@ -613,6 +760,7 @@ async fn update_global_identity(
         name,
         memberships: input.memberships,
         created_at,
+        has_other_memberships: other_memberships,
     }))
 }
 
@@ -621,9 +769,52 @@ async fn delete_global_identity(
     headers: HeaderMap,
     Json(input): Json<IdentityAdminDelete>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     let id = input.id;
     let mut tx = state.db.begin().await.map_err(internal)?;
+    if let Some(branch_id) = branch_scope.as_deref() {
+        let has_membership: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1 AND branch_id=$2)",
+        )
+        .bind(id)
+        .bind(branch_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if !has_membership {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Identity not found in this branch".into(),
+            ));
+        }
+        let other_memberships: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM identity_memberships WHERE user_id=$1 AND branch_id<>$2)",
+        )
+        .bind(id)
+        .bind(branch_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if other_memberships {
+            sqlx::query("DELETE FROM identity_memberships WHERE user_id=$1 AND branch_id=$2")
+                .bind(id)
+                .bind(branch_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            record_identity_audit_tx(
+                &mut tx,
+                "identity.membership.removed",
+                audit_actor_email(&headers),
+                Some(branch_id),
+                None,
+                serde_json::json!({ "user_id": id }),
+            )
+            .await?;
+            tx.commit().await.map_err(internal)?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
     let email: String =
         sqlx::query_scalar("DELETE FROM identity_users WHERE id = $1 RETURNING email")
             .bind(id)
@@ -635,7 +826,9 @@ async fn delete_global_identity(
         &mut tx,
         "identity.deleted",
         audit_actor_email(&headers),
-        audit_actor_branch(&headers),
+        branch_scope
+            .as_deref()
+            .or_else(|| audit_actor_branch(&headers)),
         Some(&email),
         serde_json::json!({}),
     )
@@ -648,7 +841,7 @@ async fn list_identity_audit_events(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<IdentityAuditEvent>>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     let rows = sqlx::query_as::<
         _,
         (
@@ -673,8 +866,10 @@ async fn list_identity_audit_events(
                     to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at
              FROM branch_security_events
          ) events
-         ORDER BY created_at DESC, id DESC LIMIT 100",
+          WHERE ($1::text IS NULL OR actor_branch_id = $1)
+          ORDER BY created_at DESC, id DESC LIMIT 100",
     )
+    .bind(branch_scope)
     .fetch_all(&state.db)
     .await
     .map_err(internal)?;
@@ -776,6 +971,24 @@ async fn validate_memberships(
         }
     }
     Ok(())
+}
+
+async fn validate_scoped_memberships(
+    state: &AppState,
+    memberships: &[IdentityMembershipInput],
+    branch_scope: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    if branch_scope.is_some_and(|branch_id| {
+        memberships
+            .iter()
+            .any(|membership| membership.branch_id != branch_id)
+    }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "A branch credential may only manage memberships in its own branch".into(),
+        ));
+    }
+    validate_memberships(state, memberships).await
 }
 
 async fn record_identity_audit(
@@ -1288,10 +1501,12 @@ async fn list_all_branches(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Branch>>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
     let branches = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, city, code, enabled, provisioned, sort_order FROM branches ORDER BY sort_order, id",
+        "SELECT id, name, city, code, enabled, provisioned, sort_order
+         FROM branches WHERE ($1::text IS NULL OR id=$1) ORDER BY sort_order, id",
     )
+    .bind(branch_scope)
     .fetch_all(&state.db)
     .await
     .map_err(internal)?;
@@ -1303,7 +1518,16 @@ async fn update_branches(
     headers: HeaderMap,
     Json(input): Json<Vec<UpdateBranch>>,
 ) -> Result<Json<Vec<Branch>>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    let branch_scope = require_admin_scope(&state, &headers)?;
+    if branch_scope
+        .as_deref()
+        .is_some_and(|branch_id| input.len() != 1 || input[0].id != branch_id)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "A branch credential may only update its own branch configuration".into(),
+        ));
+    }
     if input.is_empty()
         || input.iter().any(|branch| branch.name.trim().is_empty())
         || input.iter().any(|branch| {
@@ -1380,7 +1604,7 @@ async fn delete_branch(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     let mut tx = state.db.begin().await.map_err(internal)?;
     let branch = sqlx::query_as::<_, (bool, bool)>(
         "SELECT enabled, provisioned FROM branches WHERE id = $1",
@@ -1487,17 +1711,33 @@ fn parse_agent_tokens(raw: &str) -> Result<HashMap<String, Vec<u8>>, String> {
     Ok(tokens)
 }
 
-fn require_admin_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+fn require_superadmin_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, String)> {
     let token = headers
-        .get("x-fieldwork-admin-token")
+        .get("x-fieldwork-superadmin-token")
         .and_then(|value| value.to_str().ok());
-    if token == Some(state.admin_token.as_str()) {
+    let supplied_hash = Sha256::digest(token.unwrap_or_default().as_bytes());
+    if token.is_some() && constant_time_equal(&supplied_hash, &state.superadmin_token_hash) {
         Ok(())
     } else {
         Err((
             StatusCode::UNAUTHORIZED,
-            "Administrator token required".into(),
+            "Central superadmin credential required".into(),
         ))
+    }
+}
+
+fn require_admin_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, (StatusCode, String)> {
+    if headers.contains_key("x-fieldwork-superadmin-token") {
+        require_superadmin_token(state, headers)?;
+        Ok(None)
+    } else {
+        require_agent_token(state, headers).map(Some)
     }
 }
 
@@ -1607,7 +1847,7 @@ async fn list_inventory_items(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<InventoryItemRow>>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     let rows = sqlx::query_as::<_, InventoryItemRow>(
         "SELECT id, name, unit, active FROM inventory_items ORDER BY name",
     )
@@ -1622,7 +1862,7 @@ async fn create_inventory_item(
     headers: HeaderMap,
     Json(input): Json<InventoryItemInput>,
 ) -> Result<(StatusCode, Json<InventoryItemRow>), (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     let name = input.name.trim();
     let unit = input.unit.trim();
     if name.is_empty() || name.len() > 120 || unit.is_empty() || unit.len() > 40 {
@@ -1643,7 +1883,7 @@ async fn update_inventory_item(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
     Json(input): Json<InventoryItemInput>,
 ) -> Result<Json<InventoryItemRow>, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     let name = input.name.trim();
     let unit = input.unit.trim();
     if name.is_empty() || name.len() > 120 || unit.is_empty() || unit.len() > 40 {
@@ -1664,7 +1904,7 @@ async fn delete_inventory_item(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     let result = sqlx::query("UPDATE inventory_items SET active = FALSE WHERE id = $1")
         .bind(id)
         .execute(&state.db)
@@ -1681,7 +1921,7 @@ async fn set_branch_inventory_quota(
     headers: HeaderMap,
     Json(input): Json<InventoryQuotaInput>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin_token(&state, &headers)?;
+    require_superadmin_token(&state, &headers)?;
     if input.quota < 0 {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1795,7 +2035,7 @@ mod tests {
             db: PgPoolOptions::new()
                 .connect_lazy("postgres://unused:unused@localhost/unused")
                 .expect("lazy pool"),
-            admin_token: "admin-secret".into(),
+            superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
             agent_tokens: parse_agent_tokens("branch-1=secret-one").expect("valid credentials"),
         };
         assert_eq!(
@@ -1818,6 +2058,42 @@ mod tests {
         assert!(constant_time_equal(&tokens["branch-2"], &second));
     }
 
+    #[tokio::test]
+    async fn superadmin_and_agent_credentials_have_distinct_scopes() {
+        let state = AppState {
+            db: PgPoolOptions::new()
+                .connect_lazy("postgres://unused:unused@localhost/unused")
+                .expect("lazy pool"),
+            superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
+            agent_tokens: parse_agent_tokens("branch-1=secret-one").expect("valid credentials"),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-fieldwork-agent-token", "secret-one".parse().unwrap());
+        assert_eq!(
+            require_admin_scope(&state, &headers).expect("agent scope"),
+            Some("branch-1".into())
+        );
+        headers.remove("x-fieldwork-agent-token");
+        headers.insert(
+            "x-fieldwork-superadmin-token",
+            "superadmin-secret".parse().unwrap(),
+        );
+        assert_eq!(
+            require_admin_scope(&state, &headers).expect("superadmin scope"),
+            None
+        );
+        headers.insert(
+            "x-fieldwork-superadmin-token",
+            "invalid-secret".parse().unwrap(),
+        );
+        assert_eq!(
+            require_admin_scope(&state, &headers)
+                .expect_err("invalid superadmin credential")
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
     #[test]
     fn agent_token_configuration_rejects_duplicates_and_empty_values() {
         assert!(parse_agent_tokens("branch-1=one,branch-1=two").is_err());
@@ -1831,7 +2107,7 @@ mod tests {
             db: PgPoolOptions::new()
                 .connect_lazy("postgres://unused:unused@localhost/unused")
                 .expect("lazy pool"),
-            admin_token: "admin-secret".into(),
+            superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
             agent_tokens: parse_agent_tokens("branch-1=secret-one,branch-2=secret-two")
                 .expect("valid credentials"),
         };

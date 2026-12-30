@@ -58,12 +58,21 @@ session cookie.
 
 Lists the latest 200 work orders by default. Accepts `limit` (1–200) and
 `offset`, for example `?limit=50&offset=100`. Each item includes `sync_status`
-(`pending`, `confirmed`, or `rejected`) and `sync_error`. Requires a session.
+(`pending`, `sending`, `confirmed`, or `rejected`), `sync_error`, send attempts,
+creation time, and last attempt time. Requires a session.
 
 ### `POST /api/v1/work-orders/:id/retry`
 
-Re-enqueues a rejected work order with a new operation ID and sequence.
-Requires a session; responds with `409` if the work order is not rejected.
+Accepts `{"reason":"..."}` and re-enqueues a rejected work order with a new
+operation ID and sequence. A durable decision record stores the actor, reason,
+previous operation, replacement operation, and timestamp in the same local
+transaction. Requires `work_orders:create`; responds with `409` if the work
+order is not rejected.
+
+### `GET /api/v1/work-orders/:id/sync-history`
+
+Returns the audit history of retry decisions, including actor, reason, operation
+IDs, and decision time. Requires `work_orders:read`.
 
 ### `POST /api/v1/sync`
 
@@ -143,12 +152,17 @@ central acknowledges the batch.
 ### Global identity administration
 
 `GET`, `POST`, `PUT`, and `DELETE /api/v1/admin/identities` and
-`GET /api/v1/admin/audit-events` require `x-fieldwork-admin-token`. In the UI,
-branch administrators access these endpoints through their branch agent, which
-checks the `identities:manage` permission before proxying. Identity changes
-replace the supplied membership set; each membership contains a branch ID and
-that branch's role names. Audit events include identity sign-ins and membership
-changes.
+`GET /api/v1/admin/audit-events` accept a branch's `x-fieldwork-agent-token`
+when proxied by the branch agent. Results and changes are restricted to that
+branch's memberships; shared account profile/password changes require a central
+superadmin. The agent also checks the local `identities:manage` permission.
+Identity changes replace the membership set for the authenticated branch.
+`CENTRAL_SUPERADMIN_TOKEN`, sent as `x-fieldwork-superadmin-token`, allows
+central-wide identity and branch administration.
+
+`GET /api/v1/admin/branches` returns only the authenticated branch to an agent
+credential. `PUT` may update only that branch. Creating or deleting branches
+requires the central superadmin credential.
 
 ### `POST /api/v1/auth/login`
 
@@ -208,8 +222,9 @@ work-order listing; the UI currently loads at most the latest 200.
 
 ### Central inventory administration
 
-All central inventory administration endpoints require
-`x-fieldwork-admin-token`.
+All central inventory catalog and quota administration endpoints require the
+central-only `x-fieldwork-superadmin-token`. This credential is not installed
+in branch agents.
 
 - `GET /api/v1/admin/inventory/items` lists catalog entries (including inactive
   entries).

@@ -13,7 +13,10 @@ The outbox and inbox paths have a deliberately narrow CQRS slice. The agent's
 `SyncBus` exposes typed queries for pending operations and commands to confirm,
 reject, or re-sequence them. Receipt confirmation is idempotent locally: the
 outbox row must transition from `pending` before its work-order or inventory
-projection is updated.
+projection is updated. Immediately before a send it transitions to `sending`
+and records the attempt timestamp/count; interrupted sends remain retryable.
+Work-order retry decisions keep the rejected operation and add an audit row
+containing the actor, reason, old/new operation IDs, and decision time.
 
 Central's `InboxBus` processes receive-operation commands, while its query
 returns the next sequence for an authenticated branch. Receive processing takes
@@ -24,6 +27,12 @@ conflict; agents keep operations pending and retry after re-sequencing.
 
 This is an in-process command/query boundary over SQLx, not a generic mediator
 framework, broker, event store, or full application-wide CQRS rewrite.
+
+Local sessions have an absolute offline lifetime configured with
+`FIELDWORK_OFFLINE_SESSION_TTL_SECONDS` (60–28800, default 28800). Production
+requires an explicit 32-character-minimum central admin secret, stores its hash
+centrally, and issues `Secure` cookies. The admin proxy still relies on a shared
+secret and is not a replacement for scoped administrator identities.
 
 The current contracts exchange JSON over HTTP. The central service uses
 `received_operations` as the durable inbox for the synchronization protocol.
@@ -93,12 +102,13 @@ attempt count; transport errors also leave it pending, but do not yet increment
 the count. The loop uses increasing backoff with simple jitter. Rejection state
 is stored in the local outbox and exposed on the work order.
 
-The protocol still needs hardening: clearer classification of transient errors,
-persisting attempts before each send, and high-volume stress tests with
-simultaneous writers. The integration scenario launches eight competing central
-inbox requests on one sequence, then two simultaneous local writes; it verifies
-conflict responses, FIFO re-sequencing, and exactly one application per
-operation.
+The protocol still needs clearer classification of transient errors and
+high-volume stress tests with simultaneous writers. `make test-load` runs a
+bounded isolated central-inbox load and reports throughput plus p50/p95/p99/max
+latency as JSON. It does not yet measure agent reconnect storms. The separate
+integration scenario launches eight competing central inbox requests on one
+sequence, then two simultaneous local writes; it verifies conflict responses,
+FIFO re-sequencing, and exactly one application per operation.
 
 ## Inventory and offline consumption
 

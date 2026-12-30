@@ -130,13 +130,16 @@ consumption with an outbox, and sync that preserves offline consumption when a
 quota was reduced. Branch operators can consume from the Stock page; catalog
 and quota setup uses the central admin API.
 
-Not implemented or not yet verified: interactive fault controls and
-high-volume simultaneous-writer stress testing. The isolated Rust integration
-runner covers lost receipts, eight competing central inbox requests, concurrent
-local writes, sequence-collision recovery, agent restart, and offline stock
-consumption. The central administration proxy still uses a separate shared
-admin token. Local login should not be treated as production-grade
-authentication.
+The development-only interactive fault panel can isolate the three local
+branches or add latency; see `doc/operations.md` for activation and restoration.
+High-volume simultaneous-writer load measurement is available with `make test-load`;
+it reports local environment metrics rather than a production guarantee. The
+isolated Rust integration runner covers lost receipts, eight competing central
+inbox requests, concurrent local writes, sequence-collision recovery, agent
+restart, and offline stock consumption. Production now requires a long
+central-administration secret and secure session cookies, but the admin proxy
+still uses a shared token and local login is not a complete production identity
+system.
 
 ## Documentation
 

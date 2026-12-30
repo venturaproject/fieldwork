@@ -24,14 +24,30 @@ struct AppState {
     db: SqlitePool,
     branch_id: String,
     central_url: String,
-    central_admin_token: String,
     central_agent_token: String,
     client: reqwest::Client,
+    offline_session_ttl_seconds: i64,
+    secure_session_cookie: bool,
 }
 
 #[derive(Deserialize)]
 struct CreateWorkOrder {
     description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RetryWorkOrderInput {
+    reason: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncDecision {
+    id: i64,
+    previous_operation_id: String,
+    replacement_operation_id: String,
+    actor_email: String,
+    reason: String,
+    decided_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +134,9 @@ struct WorkOrder {
     description: String,
     sync_status: String,
     sync_error: Option<String>,
+    sync_attempts: i64,
+    sync_created_at: String,
+    sync_last_attempt_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -341,6 +360,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let central_url =
         std::env::var("CENTRAL_URL").unwrap_or_else(|_| "http://localhost:8000".into());
+    let production =
+        std::env::var("FIELDWORK_ENV").unwrap_or_else(|_| "production".into()) == "production";
     let central_agent_token =
         std::env::var("CENTRAL_AGENT_TOKEN").unwrap_or_else(|_| match branch_id.as_str() {
             "branch-1" => "fieldwork-local-agent-1".into(),
@@ -348,8 +369,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "branch-3" => "fieldwork-local-agent-3".into(),
             _ => format!("fieldwork-local-agent-{branch_id}"),
         });
-    let central_admin_token = std::env::var("CENTRAL_ADMIN_TOKEN")
-        .unwrap_or_else(|_| "fieldwork-local-central-admin".into());
+    let offline_session_ttl_seconds = std::env::var("FIELDWORK_OFFLINE_SESSION_TTL_SECONDS")
+        .unwrap_or_else(|_| "28800".into())
+        .parse::<i64>()?;
+    if !(60..=28_800).contains(&offline_session_ttl_seconds) {
+        return Err("FIELDWORK_OFFLINE_SESSION_TTL_SECONDS must be between 60 and 28800".into());
+    }
     let client = reqwest::Client::new();
     tokio::spawn(register_branch_with_central(
         client.clone(),
@@ -361,9 +386,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         db,
         branch_id,
         central_url,
-        central_admin_token,
         central_agent_token,
         client,
+        offline_session_ttl_seconds,
+        secure_session_cookie: production,
     };
     tokio::spawn(identity_cache_loop(state.clone()));
     tokio::spawn(runtime_status_loop(state.clone()));
@@ -416,14 +442,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(list_admin_branches).put(update_admin_branches),
         )
         .route(
-            "/api/v1/admin/branches/:id",
-            axum::routing::delete(delete_admin_branch),
-        )
-        .route(
             "/api/v1/work-orders",
             post(create_work_order).get(list_work_orders),
         )
         .route("/api/v1/work-orders/:id/retry", post(retry_work_order))
+        .route(
+            "/api/v1/work-orders/:id/sync-history",
+            get(work_order_sync_history),
+        )
         .route(
             "/api/v1/inventory",
             get(list_inventory).post(consume_inventory),
@@ -909,7 +935,7 @@ async fn list_admin_branches(
     let response = state
         .client
         .get(format!("{}/api/v1/admin/branches", state.central_url))
-        .header("x-fieldwork-admin-token", &state.central_admin_token)
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
         .send()
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
@@ -935,7 +961,7 @@ async fn update_admin_branches(
     let response = state
         .client
         .put(format!("{}/api/v1/admin/branches", state.central_url))
-        .header("x-fieldwork-admin-token", &state.central_admin_token)
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
         .json(&input)
         .send()
         .await
@@ -961,39 +987,6 @@ async fn update_admin_branches(
         .await
         .map(Json)
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
-}
-
-async fn delete_admin_branch(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    require_branch_admin_permission(&state, &headers, "users:delete").await?;
-    let response = state
-        .client
-        .delete(format!("{}/api/v1/admin/branches/{id}", state.central_url))
-        .header("x-fieldwork-admin-token", &state.central_admin_token)
-        .send()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-    if response.status() == StatusCode::NO_CONTENT {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        let status = response.status();
-        let detail = response.text().await.unwrap_or_default();
-        Err((
-            if status.is_client_error() {
-                status
-            } else {
-                StatusCode::BAD_GATEWAY
-            },
-            if detail.is_empty() {
-                "Could not delete branch".into()
-            } else {
-                detail
-            },
-        ))
-    }
 }
 
 async fn proxy_global_identities(
@@ -1102,7 +1095,7 @@ async fn central_admin_proxy(
     let mut request = state
         .client
         .request(method, format!("{}{}", state.central_url, path))
-        .header("x-fieldwork-admin-token", &state.central_admin_token)
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
         .header("x-fieldwork-actor-email", actor.1)
         .header("x-fieldwork-actor-branch", &state.branch_id);
     if let Some(body) = body {
@@ -1160,6 +1153,16 @@ async fn open_database(path: &str) -> Result<SqlitePool, sqlx::Error> {
     }
     sqlx::query("CREATE TABLE IF NOT EXISTS outbox (operation_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, operation_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(&db).await?;
+    let has_last_attempt_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('outbox') WHERE name = 'last_attempt_at'",
+    )
+    .fetch_one(&db)
+    .await?;
+    if has_last_attempt_at == 0 {
+        sqlx::query("ALTER TABLE outbox ADD COLUMN last_attempt_at TEXT")
+            .execute(&db)
+            .await?;
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS inventory_cache (
             item_id TEXT PRIMARY KEY,
@@ -1247,6 +1250,20 @@ async fn open_database(path: &str) -> Result<SqlitePool, sqlx::Error> {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             read_at TEXT,
             UNIQUE(user_id, event_key)
+        )",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sync_decisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            work_order_id TEXT NOT NULL,
+            previous_operation_id TEXT NOT NULL,
+            replacement_operation_id TEXT NOT NULL,
+            actor_user_id INTEGER NOT NULL,
+            actor_email TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )",
     )
     .execute(&db)
@@ -1413,10 +1430,11 @@ async fn login(
 
     let token = Uuid::new_v4().simple().to_string();
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + 28800)",
+        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + ?)",
     )
     .bind(token_digest(&token))
     .bind(user.0)
+    .bind(state.offline_session_ttl_seconds)
     .execute(&state.db)
     .await
     .map_err(internal)?;
@@ -1429,7 +1447,15 @@ async fn login(
     .await?;
     let payload = session_payload(&state, user.0, user.1, user.2, user.4).await?;
     let cookie_name = session_cookie_name(&state.branch_id);
-    let cookie = format!("{cookie_name}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=28800");
+    let secure = if state.secure_session_cookie {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{cookie_name}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{secure}",
+        state.offline_session_ttl_seconds
+    );
     Ok(([(SET_COOKIE, cookie)], Json(payload)))
 }
 
@@ -1497,8 +1523,13 @@ async fn logout(
             .execute(&state.db)
             .await;
     }
+    let secure = if state.secure_session_cookie {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
+        "{}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure}",
         session_cookie_name(&state.branch_id)
     );
     (StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)])
@@ -2323,6 +2354,11 @@ async fn create_work_order(
             description: description.into(),
             sync_status: "pending".into(),
             sync_error: None,
+            sync_attempts: 0,
+            sync_created_at: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+            sync_last_attempt_at: None,
         }),
     ))
 }
@@ -2335,8 +2371,23 @@ async fn list_work_orders(
     require_permission(&state, &headers, "work_orders:read").await?;
     let limit = page.limit.unwrap_or(200).clamp(1, 200);
     let offset = page.offset.unwrap_or(0).max(0);
-    let rows = sqlx::query_as::<_, (String, String, String, Option<String>)>(
-        "SELECT id, description, sync_status, sync_error FROM work_orders ORDER BY rowid DESC LIMIT ? OFFSET ?",
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            String,
+            Option<String>,
+        ),
+    >(
+        "SELECT w.id, w.description, w.sync_status, w.sync_error,
+                COALESCE(o.attempts,0), COALESCE(o.created_at,''), o.last_attempt_at
+         FROM work_orders w LEFT JOIN outbox o
+           ON json_extract(o.payload,'$.work_order_id')=w.id
+         ORDER BY w.rowid DESC LIMIT ? OFFSET ?",
     )
     .bind(limit)
     .bind(offset)
@@ -2345,15 +2396,28 @@ async fn list_work_orders(
     .map_err(internal)?;
     let result = rows
         .into_iter()
-        .filter_map(|(id, description, sync_status, sync_error)| {
-            Uuid::parse_str(&id).ok().map(|id| WorkOrder {
+        .filter_map(
+            |(
                 id,
-                branch_id: state.branch_id.clone(),
                 description,
                 sync_status,
                 sync_error,
-            })
-        })
+                sync_attempts,
+                sync_created_at,
+                sync_last_attempt_at,
+            )| {
+                Uuid::parse_str(&id).ok().map(|id| WorkOrder {
+                    id,
+                    branch_id: state.branch_id.clone(),
+                    description,
+                    sync_status,
+                    sync_error,
+                    sync_attempts,
+                    sync_created_at,
+                    sync_last_attempt_at,
+                })
+            },
+        )
         .collect();
     Ok(Json(result))
 }
@@ -2586,8 +2650,16 @@ async fn retry_work_order(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Json(input): Json<RetryWorkOrderInput>,
 ) -> Result<Json<WorkOrder>, (StatusCode, String)> {
-    require_permission(&state, &headers, "work_orders:create").await?;
+    let actor = require_permission(&state, &headers, "work_orders:create").await?;
+    let reason = input.reason.trim();
+    if reason.is_empty() || reason.len() > 500 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Resolution reason must be between 1 and 500 characters".into(),
+        ));
+    }
     let id_string = id.to_string();
     let mut tx = state.db.begin().await.map_err(internal)?;
     let order = sqlx::query_as::<_, (String, String)>(
@@ -2604,6 +2676,19 @@ async fn retry_work_order(
             "Only rejected work orders can be retried".into(),
         ));
     }
+    let previous_operation_id: String = sqlx::query_scalar(
+        "SELECT operation_id FROM outbox
+         WHERE status='rejected' AND json_extract(payload,'$.work_order_id')=?
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(&id_string)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    .ok_or((
+        StatusCode::CONFLICT,
+        "Rejected operation history is missing".into(),
+    ))?;
 
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM outbox")
         .fetch_one(&mut *tx)
@@ -2618,6 +2703,21 @@ async fn retry_work_order(
         "UPDATE outbox SET status = 'superseded' WHERE status = 'rejected' AND json_extract(payload, '$.work_order_id') = ?",
     )
     .bind(&id_string)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    sqlx::query(
+        "INSERT INTO sync_decisions
+         (work_order_id, previous_operation_id, replacement_operation_id,
+          actor_user_id, actor_email, reason)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id_string)
+    .bind(previous_operation_id)
+    .bind(operation_id.to_string())
+    .bind(actor.0)
+    .bind(actor.1)
+    .bind(reason)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
@@ -2643,7 +2743,58 @@ async fn retry_work_order(
         description: order.0,
         sync_status: "pending".into(),
         sync_error: None,
+        sync_attempts: 0,
+        sync_created_at: time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+        sync_last_attempt_at: None,
     }))
+}
+
+async fn work_order_sync_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<SyncDecision>>, (StatusCode, String)> {
+    require_permission(&state, &headers, "work_orders:read").await?;
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_orders WHERE id=?")
+        .bind(id.to_string())
+        .fetch_one(&state.db)
+        .await
+        .map_err(internal)?;
+    if exists == 0 {
+        return Err((StatusCode::NOT_FOUND, "Work order not found".into()));
+    }
+    let rows = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+        "SELECT id, previous_operation_id, replacement_operation_id,
+                actor_email, reason, decided_at
+         FROM sync_decisions WHERE work_order_id=? ORDER BY id DESC",
+    )
+    .bind(id.to_string())
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    previous_operation_id,
+                    replacement_operation_id,
+                    actor_email,
+                    reason,
+                    decided_at,
+                )| SyncDecision {
+                    id,
+                    previous_operation_id,
+                    replacement_operation_id,
+                    actor_email,
+                    reason,
+                    decided_at,
+                },
+            )
+            .collect(),
+    ))
 }
 
 async fn sync_now(
@@ -2719,6 +2870,10 @@ async fn sync_pending(state: &AppState) -> Result<usize, String> {
             operation_type: row.operation_type,
             payload: serde_json::from_str(&row.payload).map_err(|e| e.to_string())?,
         };
+        bus.command(sync_bus::SyncCommand::MarkSent {
+            operation_id: operation_id.clone(),
+        })
+        .await?;
         let response = state
             .client
             .post(format!("{}/api/v1/sync/operations", state.central_url))
@@ -2898,9 +3053,10 @@ mod tests {
             db,
             branch_id: branch_id.into(),
             central_url: "http://127.0.0.1:1".into(),
-            central_admin_token: "test-token".into(),
             central_agent_token: "test-agent-token".into(),
             client: reqwest::Client::new(),
+            offline_session_ttl_seconds: 28_800,
+            secure_session_cookie: false,
         }
     }
 
@@ -2916,7 +3072,9 @@ mod tests {
         seed_demo_user(&db, "operator@example.test", "correct-horse")
             .await
             .expect("seed test account");
-        let state = test_state(db, "branch-1");
+        let mut state = test_state(db, "branch-1");
+        state.offline_session_ttl_seconds = 900;
+        state.secure_session_cookie = true;
 
         let (headers, Json(session)) = login(
             State(state.clone()),
@@ -2929,6 +3087,8 @@ mod tests {
         .expect("successful login");
         assert_eq!(session.user.branch_id, "branch-1");
         assert!(headers[0].1.contains("HttpOnly"));
+        assert!(headers[0].1.contains("Max-Age=900"));
+        assert!(headers[0].1.contains("Secure"));
         let cookie = headers[0].1.split(';').next().expect("cookie pair");
         let mut request_headers = HeaderMap::new();
         request_headers.insert(
@@ -3266,9 +3426,16 @@ mod tests {
             .await
             .expect("mark outbox rejected");
 
-        let Json(retried) = retry_work_order(State(state.clone()), headers.clone(), Path(order.id))
-            .await
-            .expect("retry rejected order");
+        let Json(retried) = retry_work_order(
+            State(state.clone()),
+            headers.clone(),
+            Path(order.id),
+            Json(RetryWorkOrderInput {
+                reason: "Reviewed the rejection and corrected the upstream issue".into(),
+            }),
+        )
+        .await
+        .expect("retry rejected order");
         assert_eq!(retried.sync_status, "pending");
         assert_eq!(retried.sync_error, None);
         let statuses: Vec<String> =
@@ -3277,6 +3444,26 @@ mod tests {
                 .await
                 .expect("read outbox states");
         assert_eq!(statuses, vec!["superseded", "pending"]);
+        let decisions = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT actor_email, reason, previous_operation_id FROM sync_decisions",
+        )
+        .fetch_all(&state.db)
+        .await
+        .expect("read resolution audit");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].0, "admin@example.test");
+        assert_eq!(
+            decisions[0].1,
+            "Reviewed the rejection and corrected the upstream issue"
+        );
+        assert!(!decisions[0].2.is_empty());
+        let Json(history) =
+            work_order_sync_history(State(state.clone()), headers.clone(), Path(order.id))
+                .await
+                .expect("list resolution history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].actor_email, "admin@example.test");
+        assert_eq!(history[0].reason, decisions[0].1);
 
         let Json(page) = list_work_orders(
             State(state),

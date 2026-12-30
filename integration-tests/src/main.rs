@@ -15,7 +15,7 @@ struct TestConfig {
     proxy_admin_url: String,
     central_url: String,
     test_subnet: String,
-    admin_token: String,
+    superadmin_token: String,
     agent_token: String,
     demo_email: String,
     demo_password: String,
@@ -115,7 +115,7 @@ fn config() -> Result<TestConfig, String> {
         proxy_admin_url: format!("http://127.0.0.1:{proxy_port}"),
         central_url: format!("http://127.0.0.1:{central_port}"),
         test_subnet,
-        admin_token: "integration-central-admin".into(),
+        superadmin_token: "integration-central-superadmin-secret-32chars".into(),
         agent_token: "integration-agent-1".into(),
         demo_email: "operator@fieldwork.local".into(),
         demo_password: "local-demo-only".into(),
@@ -150,7 +150,10 @@ fn compose(config: &TestConfig, args: &[&str], check: bool) -> Result<Output, St
             config.central_url.rsplit(':').next().unwrap_or("0"),
         )
         .env("FIELDWORK_TEST_SUBNET", &config.test_subnet)
-        .env("FIELDWORK_CENTRAL_ADMIN_TOKEN", &config.admin_token)
+        .env(
+            "FIELDWORK_CENTRAL_SUPERADMIN_TOKEN",
+            &config.superadmin_token,
+        )
         .env("FIELDWORK_AGENT_TOKEN_BRANCH_1", &config.agent_token)
         .env("FIELDWORK_DEMO_EMAIL", &config.demo_email)
         .env("FIELDWORK_DEMO_PASSWORD", &config.demo_password)
@@ -556,6 +559,62 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
         &agent_header,
     )
     .await?;
+    let scoped_branches = request(
+        client,
+        &format!("{}/api/v1/admin/branches", config.central_url),
+        Method::GET,
+        None,
+        None,
+        &agent_header,
+    )
+    .await?
+    .1;
+    if scoped_branches
+        .as_array()
+        .is_none_or(|branches| branches.len() != 1 || branches[0]["id"] != "branch-1")
+    {
+        return Err(format!(
+            "branch credential returned out-of-scope branch settings: {scoped_branches}"
+        ));
+    }
+    let forbidden_update = client
+        .put(format!("{}/api/v1/admin/branches", config.central_url))
+        .header("x-fieldwork-agent-token", &config.agent_token)
+        .json(&json!([{
+            "id": "branch-2",
+            "name": "Out of scope",
+            "city": "Nowhere",
+            "code": "OUT",
+            "enabled": true,
+            "sort_order": 99
+        }]))
+        .send()
+        .await
+        .map_err(|error| format!("cross-branch settings request failed: {error}"))?;
+    if forbidden_update.status() != StatusCode::FORBIDDEN {
+        return Err(format!(
+            "branch credential cross-branch settings update returned {}",
+            forbidden_update.status()
+        ));
+    }
+    let denied_inventory = client
+        .get(format!(
+            "{}/api/v1/admin/inventory/items",
+            config.central_url
+        ))
+        .header("x-fieldwork-agent-token", &config.agent_token)
+        .send()
+        .await
+        .map_err(|error| format!("agent inventory authorization request failed: {error}"))?;
+    if denied_inventory.status() != StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "branch credential accessed central inventory administration: {}",
+            denied_inventory.status()
+        ));
+    }
+    println!(
+        "PASS: branch credentials are restricted to their own settings and cannot access central inventory administration."
+    );
     let collided_sequence = sequence_info["next_sequence"]
         .as_i64()
         .ok_or("central did not return its next operation sequence")?;
@@ -710,7 +769,10 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
         "PASS: eight simultaneous central writers serialized a colliding sequence; two simultaneous local writers were re-sequenced and confirmed exactly once."
     );
 
-    let admin_header = [("x-fieldwork-admin-token", config.admin_token.as_str())];
+    let admin_header = [(
+        "x-fieldwork-superadmin-token",
+        config.superadmin_token.as_str(),
+    )];
     let (_, item, _) = request(
         client,
         &format!("{}/api/v1/admin/inventory/items", config.central_url),

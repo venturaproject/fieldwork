@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      operations:
+        description: Number of isolated sync operations
+        type: number
+        default: 1000
+      concurrency:
+        description: Maximum in-flight requests
+        type: number
+        default: 32
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust checks and integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Check
+        run: cargo check --workspace
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Prepare integration cache volumes
+        run: |
+          docker volume create fieldwork-integration-cargo-cache
+          docker volume create fieldwork-integration-target
+      - name: Isolated synchronization integration test
+        run: cargo run -p fieldwork-integration-tests
+
+  frontend:
+    name: Frontend checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.3.4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm check:architecture
+      - run: pnpm build
+
+  load-test:
+    name: Isolated sync load test
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run bounded load test
+        env:
+          FIELDWORK_LOAD_OPERATIONS: ${{ inputs.operations }}
+          FIELDWORK_LOAD_CONCURRENCY: ${{ inputs.concurrency }}
+          FIELDWORK_LOAD_REPORT: load-test-report.json
+        run: cargo run -p fieldwork-integration-tests --bin load-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fieldwork-sync-load-report
+          path: load-test-report.json
+          if-no-files-found: error
+          retention-days: 30

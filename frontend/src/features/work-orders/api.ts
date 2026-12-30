@@ -4,6 +4,23 @@ import type { BranchRuntimeStatus } from "@/domain/branch-runtime-status";
 
 export type { WorkOrder } from "@/domain/work-order";
 
+export type FaultToxic = {
+  name: string;
+  type: string;
+  stream: "upstream" | "downstream";
+  toxicity: number;
+  attributes: Record<string, number>;
+};
+
+export type SyncDecision = {
+  id: number;
+  previous_operation_id: string;
+  replacement_operation_id: string;
+  actor_email: string;
+  reason: string;
+  decided_at: string;
+};
+
 const endpoint = (branch: Branch, path: string) => `/agent/${branch.id}/api/v1${path}`;
 
 async function ensureOk(response: Response, fallback: string) {
@@ -28,12 +45,24 @@ export async function createWorkOrder(branch: Branch, description: string): Prom
   return response.json() as Promise<WorkOrder>;
 }
 
-export async function retryWorkOrder(branch: Branch, id: string): Promise<WorkOrder> {
+export async function retryWorkOrder(branch: Branch, id: string, reason: string): Promise<WorkOrder> {
   const response = await ensureOk(
-    await fetch(endpoint(branch, `/work-orders/${id}/retry`), { method: "POST" }),
+    await fetch(endpoint(branch, `/work-orders/${id}/retry`), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason }),
+    }),
     "No se pudo volver a enviar el parte.",
   );
   return response.json() as Promise<WorkOrder>;
+}
+
+export async function listWorkOrderSyncHistory(branch: Branch, id: string): Promise<SyncDecision[]> {
+  const response = await ensureOk(
+    await fetch(endpoint(branch, `/work-orders/${id}/sync-history`)),
+    "No se pudo cargar el historial de resolución.",
+  );
+  return response.json() as Promise<SyncDecision[]>;
 }
 
 export function recoveryHintKey(reason: string) {
@@ -62,4 +91,54 @@ export async function listBranchRuntimeStatus(): Promise<BranchRuntimeStatus[]> 
   const response = await fetch("/central/api/v1/branches/status", { cache: "no-store" });
   if (!response.ok) throw new Error("Branch operational status is unavailable.");
   return response.json() as Promise<BranchRuntimeStatus[]>;
+}
+
+const faultToxicNames = [
+  "fieldwork-disconnect-up",
+  "fieldwork-disconnect-down",
+  "fieldwork-latency-up",
+  "fieldwork-latency-down",
+];
+
+export async function listDevelopmentFaults(): Promise<FaultToxic[]> {
+  const response = await fetch("/faults/proxies/central/toxics", { cache: "no-store" });
+  if (!response.ok) throw new Error("Development fault controls are unavailable.");
+  return response.json() as Promise<FaultToxic[]>;
+}
+
+async function deleteDevelopmentToxic(name: string) {
+  const response = await fetch(`/faults/proxies/central/toxics/${name}`, { method: "DELETE" });
+  if (!response.ok && response.status !== 404) throw new Error("Could not clear the previous network fault.");
+}
+
+async function setDevelopmentToxics(toxics: Array<Pick<FaultToxic, "name" | "type" | "stream" | "attributes">>) {
+  await Promise.all(faultToxicNames.map(deleteDevelopmentToxic));
+  for (const toxic of toxics) {
+    const response = await fetch("/faults/proxies/central/toxics", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...toxic, toxicity: 1 }),
+    });
+    if (!response.ok) throw new Error("Could not apply the network fault.");
+  }
+}
+
+export async function disconnectDevelopmentBranches() {
+  await setDevelopmentToxics([
+    { name: "fieldwork-disconnect-up", type: "limit_data", stream: "upstream", attributes: { bytes: 0 } },
+    { name: "fieldwork-disconnect-down", type: "limit_data", stream: "downstream", attributes: { bytes: 0 } },
+  ]);
+}
+
+export async function addDevelopmentLatency(milliseconds: number) {
+  const latency = Math.max(0, Math.min(5_000, Math.round(milliseconds)));
+  if (latency === 0) return restoreDevelopmentConnection();
+  await setDevelopmentToxics([
+    { name: "fieldwork-latency-up", type: "latency", stream: "upstream", attributes: { latency, jitter: 0 } },
+    { name: "fieldwork-latency-down", type: "latency", stream: "downstream", attributes: { latency, jitter: 0 } },
+  ]);
+}
+
+export async function restoreDevelopmentConnection() {
+  await Promise.all(faultToxicNames.map(deleteDevelopmentToxic));
 }

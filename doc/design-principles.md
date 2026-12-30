@@ -29,15 +29,17 @@ receipt, an agent restart, and a retry that leaves one central effect. The Rust
 integration runner also launches eight simultaneous central inbox requests for
 one sequence and two simultaneous local writes, then verifies FIFO re-sequencing
 and one central effect per operation. It covers offline inventory consumption
-across an agent restart and quota reduction too. High-volume simultaneous-writer
-stress testing remains outstanding.
+across an agent restart and quota reduction too. `make test-load` now provides a
+separate isolated workload with throughput and latency metrics, but results are
+environment-specific and do not yet cover multi-agent reconnect storms.
 
 ## Planned evolution
 
-1. Add catalog/quota management UI and inventory concurrency tests.
-2. Stress-test simultaneous sync writers and sequence re-sequencing.
-3. Extract further domain/use-case boundaries where behavior justifies it.
-4. Instrument OpenTelemetry and Jaeger.
+1. Replace the shared central admin token with scoped, auditable admin identity.
+2. Measure and control simultaneous branch reconnection with backoff and jitter.
+3. Add catalog/quota management UI and inventory concurrency tests.
+4. Extract further domain/use-case boundaries where behavior justifies it.
+5. Instrument OpenTelemetry and Jaeger.
 
 Do not introduce Kafka, Kubernetes, event sourcing, or expand CQRS beyond the
 sync boundary without a demonstrated need.

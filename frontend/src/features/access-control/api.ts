@@ -32,6 +32,7 @@ export type GlobalIdentity = {
   name: string;
   memberships: GlobalIdentityMembership[];
   created_at: string;
+  has_other_memberships: boolean;
 };
 export type IdentityAuditEvent = {
   id: string;

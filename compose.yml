@@ -22,8 +22,9 @@ services:
       - cargo-cache:/usr/local/cargo/registry
       - central-target:/workspace/target
     environment:
+      FIELDWORK_ENV: development
       DATABASE_URL: postgres://fieldwork:fieldwork_local@postgres:5432/fieldwork
-      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      CENTRAL_SUPERADMIN_TOKEN: ${FIELDWORK_CENTRAL_SUPERADMIN_TOKEN:-fieldwork-local-central-superadmin}
       FIELDWORK_AGENT_TOKENS: ${FIELDWORK_AGENT_TOKENS:-branch-1=${FIELDWORK_AGENT_TOKEN_BRANCH_1:-fieldwork-local-agent-1},branch-2=${FIELDWORK_AGENT_TOKEN_BRANCH_2:-fieldwork-local-agent-2},branch-3=${FIELDWORK_AGENT_TOKEN_BRANCH_3:-fieldwork-local-agent-3}}
       RUST_LOG: central=info,tower_http=info
     depends_on:
@@ -42,13 +43,14 @@ services:
       - agent-target:/workspace/target
       - branch-1-data:/data
     environment:
+      FIELDWORK_ENV: development
       BRANCH_ID: branch-1
       BRANCH_NAME: Madrid · Centro
       BRANCH_CITY: Madrid
       BRANCH_CODE: MAD
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
-      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
       CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_1:-fieldwork-local-agent-1}
       DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
       DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}
@@ -67,13 +69,14 @@ services:
       - agent-target:/workspace/target
       - branch-2-data:/data
     environment:
+      FIELDWORK_ENV: development
       BRANCH_ID: branch-2
       BRANCH_NAME: Valencia · Norte
       BRANCH_CITY: Valencia
       BRANCH_CODE: VLC
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
-      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
       CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_2:-fieldwork-local-agent-2}
       DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
       DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}
@@ -92,13 +95,14 @@ services:
       - agent-target:/workspace/target
       - branch-3-data:/data
     environment:
+      FIELDWORK_ENV: development
       BRANCH_ID: branch-3
       BRANCH_NAME: Bilbao · Taller
       BRANCH_CITY: Bilbao
       BRANCH_CODE: BIO
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
-      CENTRAL_ADMIN_TOKEN: ${FIELDWORK_CENTRAL_ADMIN_TOKEN:-fieldwork-local-central-admin}
+      FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
       CENTRAL_AGENT_TOKEN: ${FIELDWORK_AGENT_TOKEN_BRANCH_3:-fieldwork-local-agent-3}
       DEMO_USER_EMAIL: ${FIELDWORK_DEMO_EMAIL:-operator@fieldwork.local}
       DEMO_USER_PASSWORD: ${FIELDWORK_DEMO_PASSWORD:-local-demo-only}

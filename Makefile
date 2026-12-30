@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f compose.yml
 
-.PHONY: help up down restart ps logs central-logs agent-logs test check clippy fmt frontend-install frontend-build lint health faults test-sync-response-loss clean-data
+.PHONY: help up down restart ps logs central-logs agent-logs test check clippy fmt frontend-install frontend-build lint health faults faults-stop test-sync-response-loss test-load clean-data
 
 help: ## Show common commands
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-18s %s\n", $$1, $$2}'
@@ -59,11 +59,17 @@ health: ## Check central and the three local agents
 		if [ "$$ready" -eq 1 ]; then echo "$$name: ok"; else echo "$$name: not ready ($$url$$path)" >&2; exit 1; fi; \
 	done
 
-faults: ## Start the development-only Toxiproxy container
-	$(COMPOSE) --profile faults up -d toxiproxy
+faults: ## Enable interactive development-only network fault controls
+	sh ./scripts/dev-faults.sh start
+
+faults-stop: ## Disable interactive network fault controls and restore direct connections
+	sh ./scripts/dev-faults.sh stop
 
 test-sync-response-loss: ## Test response loss, sequence contention, and offline stock sync
 	cargo run -p fieldwork-integration-tests
+
+test-load: ## Measure central sync throughput and p50/p95/p99 latency in isolated Compose
+	cargo run -p fieldwork-integration-tests --bin load-test
 
 clean-data: ## Stop the demo and DELETE its database and branch volumes
 	$(COMPOSE) down -v

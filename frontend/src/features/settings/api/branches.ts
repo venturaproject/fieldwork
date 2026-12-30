@@ -11,7 +11,6 @@ export async function listBranchSettings(branch: Branch): Promise<Branch[]> {
   }
   return response.json() as Promise<Branch[]>;
 }
-
 export async function saveBranchSettings(branch: Branch, settings: BranchSettingUpdate[]): Promise<Branch[]> {
   const response = await fetch(endpoint(branch), {
     method: "PUT",
@@ -25,12 +24,4 @@ export async function saveBranchSettings(branch: Branch, settings: BranchSetting
     throw new Error(message || `Request failed (${response.status})`);
   }
   return response.json() as Promise<Branch[]>;
-}
-
-export async function deleteBranchSetting(branch: Branch, branchId: string): Promise<void> {
-  const response = await fetch(`${endpoint(branch)}/${branchId}`, { method: "DELETE" });
-  if (!response.ok) {
-    const message = await response.text().catch(() => "");
-    throw new Error(message || `Request failed (${response.status})`);
-  }
 }

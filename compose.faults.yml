@@ -1,0 +1,25 @@
+services:
+  agent-1:
+    environment:
+      CENTRAL_URL: http://toxiproxy:8666
+    depends_on:
+      toxiproxy:
+        condition: service_started
+
+  agent-2:
+    environment:
+      CENTRAL_URL: http://toxiproxy:8666
+    depends_on:
+      toxiproxy:
+        condition: service_started
+
+  agent-3:
+    environment:
+      CENTRAL_URL: http://toxiproxy:8666
+    depends_on:
+      toxiproxy:
+        condition: service_started
+
+  frontend:
+    environment:
+      VITE_FIELDWORK_FAULTS_ENABLED: "true"

@@ -1,0 +1,13 @@
+services:
+  central:
+    environment:
+      FIELDWORK_ENV: development
+      FIELDWORK_AGENT_TOKENS: branch-1=fieldwork-load-agent
+    ports: !override
+      - "127.0.0.1:${FIELDWORK_LOAD_CENTRAL_PORT:-18120}:8000"
+
+networks:
+  default:
+    ipam:
+      config: !override
+        - subnet: ${FIELDWORK_LOAD_SUBNET:-10.243.0.0/24}
