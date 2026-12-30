@@ -1,10 +1,14 @@
 # Fieldwork
 
 <p align="center">
-  <img src="doc/header.png" alt="Fieldwork: offline operations and branch synchronization" width="100%">
+  <a href="https://venturaproject.github.io/fieldwork/">
+    <img src="doc/header.png" alt="Fieldwork: offline operations and branch synchronization" width="100%">
+  </a>
 </p>
 
+<p align="center">
 [Project overview on GitHub Pages](https://venturaproject.github.io/fieldwork/) · [Architecture](doc/architecture.md) · [Run locally](#quick-start)
+</p>
 
 Fieldwork is a reference application for exploring offline operations and
 reliable synchronization in a multi-branch organization. The MVP starts with a
