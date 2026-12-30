@@ -1,0 +1,38 @@
+services:
+  central:
+    ports: !reset []
+    volumes:
+      - integration-cargo-cache:/usr/local/cargo/registry
+      - integration-target:/workspace/target
+
+  toxiproxy:
+    ports: !override
+      - "127.0.0.1:${FIELDWORK_TEST_PROXY_PORT:-18474}:8474"
+
+  agent-1:
+    environment:
+      CENTRAL_URL: http://toxiproxy:8666
+    volumes:
+      - integration-cargo-cache:/usr/local/cargo/registry
+      - integration-target:/workspace/target
+    ports: !override
+      - "127.0.0.1:${FIELDWORK_TEST_AGENT_PORT:-18101}:8100"
+    depends_on:
+      central:
+        condition: service_started
+      toxiproxy:
+        condition: service_started
+
+networks:
+  default:
+    ipam:
+      config: !override
+        - subnet: ${FIELDWORK_TEST_SUBNET:-10.241.0.0/24}
+
+volumes:
+  integration-cargo-cache:
+    name: fieldwork-integration-cargo-cache
+    external: true
+  integration-target:
+    name: fieldwork-integration-target
+    external: true

@@ -1,5 +1,3 @@
-# Fieldwork
-
 <p align="center">
   <a href="https://venturaproject.github.io/fieldwork/">
     <img src="doc/header.png" alt="Fieldwork: offline operations and branch synchronization" width="100%">
@@ -53,6 +51,10 @@ Run `make help` to see common commands. To stop services while preserving data:
 ```bash
 docker compose -f compose.yml down
 ```
+
+Run `make test-sync-response-loss` for an isolated integration test that drops a
+central receipt, restarts the branch agent, and verifies that retry produces a
+single central work order.
 
 To also delete the demo's persisted data:
 
@@ -124,9 +126,10 @@ review identity audit events, and inspect cache freshness. Rejected operations
 include recovery guidance and support retry.
 
 Not implemented or not yet verified: stock, a complete sequence-conflict
-resolution workflow, Toxiproxy fault controls, response-loss-after-commit
-injection, and automated end-to-end coverage. The central administration proxy
-still uses a separate shared admin token. Local login should not be treated as
+resolution workflow, and interactive fault controls. The response-loss
+integration test covers one retry scenario; broader automated end-to-end
+coverage is still outstanding. The central administration proxy still uses a
+separate shared admin token. Local login should not be treated as
 production-grade authentication.
 
 ## Documentation
@@ -142,7 +145,5 @@ production-grade authentication.
 
 ## Next objective
 
-Add integration tests that verify persistence across restart and idempotency
-after a response is lost following the central commit. Then connect the fault
-proxy in Compose and expand the domain to branch-level stock consumption and
-quotas.
+Define the branch-level stock model and its quota, offline-consumption, and
+concurrency rules before implementing stock operations.

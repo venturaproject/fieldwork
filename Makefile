@@ -1,6 +1,6 @@
 COMPOSE := docker compose -f compose.yml
 
-.PHONY: help up down restart ps logs central-logs agent-logs test check fmt frontend-install frontend-build lint health faults clean-data
+.PHONY: help up down restart ps logs central-logs agent-logs test check fmt frontend-install frontend-build lint health faults test-sync-response-loss clean-data
 
 help: ## Show common commands
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-18s %s\n", $$1, $$2}'
@@ -58,6 +58,9 @@ health: ## Check central and the three local agents
 
 faults: ## Start the development-only Toxiproxy container
 	$(COMPOSE) --profile faults up -d toxiproxy
+
+test-sync-response-loss: ## Run the isolated response-loss and agent-restart integration test
+	python3 scripts/test_sync_response_loss.py
 
 clean-data: ## Stop the demo and DELETE its database and branch volumes
 	$(COMPOSE) down -v

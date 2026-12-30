@@ -23,9 +23,9 @@ UI-to-agent requests are same-origin. Compose also publishes API ports directly
 for local diagnostics.
 
 The application runs as one central service and one instance of the agent
-binary per branch. Agents do not communicate with one another. Toxiproxy is
-part of the demo target; its Compose profile is available but is not connected
-to the synchronization path yet.
+binary per branch. Agents do not communicate with one another. The normal demo
+connects agents directly to central. The isolated integration Compose override
+routes branch 1 through Toxiproxy for the response-loss test.
 
 ## Data ownership
 
@@ -59,5 +59,6 @@ The code does not yet claim to enforce this separation.
 
 Delivery is **at least once**. If the response is lost after commit, the agent
 may resend; the operation primary key prevents applying the receipt twice. This
-is not exactly-once delivery. Sequence conflicts and business rejections still
-need a more complete contract and integration tests.
+is not exactly-once delivery. `make test-sync-response-loss` verifies this
+behavior across an agent restart. Sequence conflicts and business rejections
+still need a more complete contract and integration tests.

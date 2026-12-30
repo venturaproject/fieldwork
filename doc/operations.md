@@ -51,13 +51,19 @@ deliberately removes the demo data.
 - Work-order responses are capped at 200 records per request with `limit` and
   `offset`. Work orders and operations are not automatically deleted: the
   retention period requires a business decision and an archival policy.
-- `toxiproxy` is available under the `faults` profile but is not yet wired into
-  the agents, and the UI has no fault controls.
+- The normal demo routes agents directly to central. The isolated integration
+  Compose override routes branch 1 through Toxiproxy; the UI has no fault
+  controls.
 
-## Outstanding target scenario
+## Response-loss integration test
 
-The automated demo should create a work order, disconnect a branch, operate
-offline, restart the agent, restore the network, lose the response after the
-commit, retry, and verify that the central service created only one record.
-Response loss after commit is not yet implemented or verified; do not describe
-the scenario as reproducible yet.
+Run `make test-sync-response-loss` to start an isolated Compose project with
+PostgreSQL, the central API, Toxiproxy, and branch 1. The test allows the request
+to reach central and drops its downstream response after the central transaction
+commits. It restarts the agent while the operation is still pending, removes the
+toxic, retries synchronization, and verifies that the local operation is
+confirmed while PostgreSQL contains exactly one work order and receipt.
+
+The test removes its isolated containers, network, and database volumes. It
+keeps dedicated Cargo registry and target volumes to make subsequent runs faster.
+This scenario does not test offline creation or concurrent sequence conflicts.

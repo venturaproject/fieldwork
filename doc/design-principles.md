@@ -21,22 +21,18 @@ and basic synchronization. Agent tests cover authentication, branch-cookie
 isolation, persistence across restart, rejected work-order retry, and bounded
 listing. Notification delivery and read state are stored locally and are
 idempotent per event and user. Central tests cover per-agent credential
-handling. There is still no
-integration coverage proving behavior after response loss following commit or
-under concurrent sequence conflicts. The schema stores outbox sequence numbers,
-but the domain does not yet enforce a complete ordering and conflict-resolution
-policy.
+handling. `make test-sync-response-loss` verifies a central commit with a lost
+receipt, an agent restart, and a retry that leaves one central effect. There is
+still no integration coverage under concurrent sequence conflicts. The schema
+stores outbox sequence numbers, but the domain does not yet enforce a complete
+ordering and conflict-resolution policy.
 
 ## Planned evolution
 
-1. Integration tests for durable outbox behavior, idempotent retry, and network
-   failure.
+1. Define and test the outbox sequence-conflict policy.
 2. Extract domain and use cases from HTTP/SQL adapters.
-3. Instrument OpenTelemetry and Jaeger; connect Toxiproxy to the real request
-   path.
-4. Add centralized identity, branch-configurable policies, and revocable
-   credentials between agents and the central service.
-5. Add assigned stock and local concurrency rules, with tests.
+3. Instrument OpenTelemetry and Jaeger.
+4. Define and implement assigned stock and local concurrency rules, with tests.
 
 Do not introduce Kafka, Kubernetes, event sourcing, or full CQRS without a
 demonstrated need.
