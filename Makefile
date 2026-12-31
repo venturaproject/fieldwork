@@ -60,10 +60,11 @@ health: ## Check central and the three local agents
 	done
 
 faults: ## Enable interactive development-only network fault controls
-	sh ./scripts/dev-faults.sh start
+	docker compose -f compose.yml -f compose.faults.yml --profile faults up -d --force-recreate agent-1 agent-2 agent-3 frontend nginx
 
 faults-stop: ## Disable interactive network fault controls and restore direct connections
-	sh ./scripts/dev-faults.sh stop
+	docker compose -f compose.yml -f compose.faults.yml --profile faults stop agent-1 agent-2 agent-3 frontend nginx toxiproxy
+	$(COMPOSE) up -d --force-recreate agent-1 agent-2 agent-3 frontend nginx
 
 test-sync-response-loss: ## Test response loss, sequence contention, and offline stock sync
 	cargo run -p fieldwork-integration-tests

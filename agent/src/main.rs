@@ -17,6 +17,7 @@ use sqlx::{
 use std::{str::FromStr, time::Duration};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+mod mcp_oauth;
 mod sync_bus;
 
 #[derive(Clone)]
@@ -137,6 +138,45 @@ struct WorkOrder {
     sync_attempts: i64,
     sync_created_at: String,
     sync_last_attempt_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CountBand {
+    None,
+    Few,
+    Several,
+    Many,
+}
+
+impl CountBand {
+    fn from_count(count: usize) -> Self {
+        match count {
+            0 => Self::None,
+            1..=4 => Self::Few,
+            5..=19 => Self::Several,
+            _ => Self::Many,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SyncInsightInput {
+    pending: CountBand,
+    sending: CountBand,
+    confirmed: CountBand,
+    rejected: CountBand,
+    sequence_conflicts: CountBand,
+    authorization_errors: CountBand,
+    unsupported_operations: CountBand,
+    other_errors: CountBand,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SyncInsightResponse {
+    summary: String,
+    provider: String,
+    model: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -362,6 +402,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("CENTRAL_URL").unwrap_or_else(|_| "http://localhost:8000".into());
     let production =
         std::env::var("FIELDWORK_ENV").unwrap_or_else(|_| "production".into()) == "production";
+    mcp_oauth::validate_config(production).map_err(std::io::Error::other)?;
     let central_agent_token =
         std::env::var("CENTRAL_AGENT_TOKEN").unwrap_or_else(|_| match branch_id.as_str() {
             "branch-1" => "fieldwork-local-agent-1".into(),
@@ -395,6 +436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(runtime_status_loop(state.clone()));
     tokio::spawn(sync_loop(state.clone()));
     let app = Router::new()
+        .merge(mcp_oauth::routes())
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/me", get(me))
@@ -445,6 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/v1/work-orders",
             post(create_work_order).get(list_work_orders),
         )
+        .route("/api/v1/ai/sync-insight", post(generate_sync_insight))
         .route("/api/v1/work-orders/:id/retry", post(retry_work_order))
         .route(
             "/api/v1/work-orders/:id/sync-history",
@@ -1239,6 +1282,22 @@ async fn open_database(path: &str) -> Result<SqlitePool, sqlx::Error> {
     }
     sqlx::query("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(&db).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS mcp_oauth_clients (client_id TEXT PRIMARY KEY, client_name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        .execute(&db).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS mcp_oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, oauth_state TEXT NOT NULL DEFAULT '', csrf_hash TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL, expires_at INTEGER NOT NULL)")
+        .execute(&db).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS mcp_oauth_codes_expiry_idx ON mcp_oauth_codes(expires_at)",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (token_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_type TEXT NOT NULL CHECK (token_type IN ('access','refresh')), scopes TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        .execute(&db).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS mcp_oauth_tokens_expiry_idx ON mcp_oauth_tokens(expires_at)",
+    )
+    .execute(&db)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS notifications (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2422,6 +2481,116 @@ async fn list_work_orders(
     Ok(Json(result))
 }
 
+async fn generate_sync_insight(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SyncInsightResponse>, (StatusCode, String)> {
+    require_permission(&state, &headers, "work_orders:read").await?;
+    let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT sync_status, sync_error
+         FROM work_orders ORDER BY rowid DESC LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(internal)?;
+
+    let mut pending = 0;
+    let mut sending = 0;
+    let mut confirmed = 0;
+    let mut rejected = 0;
+    let mut sequence_conflicts = 0;
+    let mut authorization_errors = 0;
+    let mut unsupported_operations = 0;
+    let mut other_errors = 0;
+    for (status, error) in &rows {
+        match status.as_str() {
+            "pending" => pending += 1,
+            "sending" => sending += 1,
+            "confirmed" => confirmed += 1,
+            "rejected" => {
+                rejected += 1;
+                match classify_sync_failure(error.as_deref().unwrap_or_default()) {
+                    SyncFailureCategory::SequenceConflict => sequence_conflicts += 1,
+                    SyncFailureCategory::Authorization => authorization_errors += 1,
+                    SyncFailureCategory::UnsupportedOperation => unsupported_operations += 1,
+                    SyncFailureCategory::Other => other_errors += 1,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let input = SyncInsightInput {
+        pending: CountBand::from_count(pending),
+        sending: CountBand::from_count(sending),
+        confirmed: CountBand::from_count(confirmed),
+        rejected: CountBand::from_count(rejected),
+        sequence_conflicts: CountBand::from_count(sequence_conflicts),
+        authorization_errors: CountBand::from_count(authorization_errors),
+        unsupported_operations: CountBand::from_count(unsupported_operations),
+        other_errors: CountBand::from_count(other_errors),
+    };
+    let response = state
+        .client
+        .post(format!(
+            "{}/api/v1/ai/sync-insight",
+            state.central_url.trim_end_matches('/')
+        ))
+        .timeout(std::time::Duration::from_secs(40))
+        .header("x-fieldwork-agent-token", &state.central_agent_token)
+        .json(&input)
+        .send()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AI assistance is temporarily unavailable".into(),
+            )
+        })?;
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "AI assistance is rate-limited; try again shortly".into(),
+        ));
+    }
+    if !response.status().is_success() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI assistance is temporarily unavailable".into(),
+        ));
+    }
+    response.json().await.map(Json).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "AI assistance returned an invalid response".into(),
+        )
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SyncFailureCategory {
+    SequenceConflict,
+    Authorization,
+    UnsupportedOperation,
+    Other,
+}
+
+fn classify_sync_failure(error: &str) -> SyncFailureCategory {
+    let normalized = error.to_ascii_lowercase();
+    if normalized.contains("sequence") || normalized.contains("conflict") {
+        SyncFailureCategory::SequenceConflict
+    } else if normalized.contains("unauthorized")
+        || normalized.contains("forbidden")
+        || normalized.contains("credential")
+    {
+        SyncFailureCategory::Authorization
+    } else if normalized.contains("unsupported") || normalized.contains("invalid operation") {
+        SyncFailureCategory::UnsupportedOperation
+    } else {
+        SyncFailureCategory::Other
+    }
+}
+
 async fn refresh_inventory_cache(state: &AppState) -> Result<(), (StatusCode, String)> {
     let response = state
         .client
@@ -3047,6 +3216,37 @@ fn internal(error: sqlx::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_insight_anonymization_bands_counts_and_classifies_only_categories() {
+        assert_eq!(CountBand::from_count(0), CountBand::None);
+        assert_eq!(CountBand::from_count(4), CountBand::Few);
+        assert_eq!(CountBand::from_count(5), CountBand::Several);
+        assert_eq!(CountBand::from_count(20), CountBand::Many);
+        assert_eq!(
+            classify_sync_failure("sequence conflict for branch-1"),
+            SyncFailureCategory::SequenceConflict
+        );
+        assert_eq!(
+            classify_sync_failure("unauthorized credential for user@example.test"),
+            SyncFailureCategory::Authorization
+        );
+
+        let safe_payload = serde_json::to_string(&SyncInsightInput {
+            pending: CountBand::Few,
+            sending: CountBand::None,
+            confirmed: CountBand::Many,
+            rejected: CountBand::Few,
+            sequence_conflicts: CountBand::Few,
+            authorization_errors: CountBand::None,
+            unsupported_operations: CountBand::None,
+            other_errors: CountBand::None,
+        })
+        .expect("serialize anonymized summary");
+        assert!(!safe_payload.contains("user@example.test"));
+        assert!(!safe_payload.contains("branch-1"));
+        assert!(!safe_payload.contains("description"));
+    }
 
     fn test_state(db: SqlitePool, branch_id: &str) -> AppState {
         AppState {

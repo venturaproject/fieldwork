@@ -130,16 +130,31 @@ consumption with an outbox, and sync that preserves offline consumption when a
 quota was reduced. Branch operators can consume from the Stock page; catalog
 and quota setup uses the central admin API.
 
+The **MCP connection** page exposes a branch-specific, read-only MCP endpoint.
+Clients authenticate with OAuth Authorization Code + PKCE and receive only
+`work_orders:read`; users approve access in Fieldwork before the client can query
+work orders and sync overview.
+
+The synchronization page can optionally request AI-generated operational
+guidance. The branch agent reduces recent sync data to coarse count bands and
+fixed error categories before central sends it to Groq, NVIDIA, or Free.ai. Work
+order text, personal data, and record IDs are not sent. The result is advisory
+only and never changes synchronization state; offline work continues if AI is
+unavailable. Current access depends on provider free/trial tiers and quotas;
+additional OpenAI-compatible APIs can be configured centrally. Direct Anthropic
+Claude still needs a dedicated adapter or compatible gateway. All providers
+remain subject to API, cost, and privacy reviews.
+
 The development-only interactive fault panel can isolate the three local
 branches or add latency; see `doc/operations.md` for activation and restoration.
 High-volume simultaneous-writer load measurement is available with `make test-load`;
 it reports local environment metrics rather than a production guarantee. The
 isolated Rust integration runner covers lost receipts, eight competing central
 inbox requests, concurrent local writes, sequence-collision recovery, agent
-restart, and offline stock consumption. Production now requires a long
-central-administration secret and secure session cookies, but the admin proxy
-still uses a shared token and local login is not a complete production identity
-system.
+restart, and offline stock consumption. Production requires a central-only
+superadmin secret and secure session cookies. Branch administration is scoped by
+per-agent credentials; remaining production security gaps are tracked in the
+OWASP security audit plan.
 
 ## Documentation
 
@@ -150,4 +165,5 @@ system.
 - [Frontend](doc/frontend.md)
 - [HTTP API contract](doc/api.md)
 - [Operations and security](doc/operations.md)
+- [Security standard and audit plan](doc/security.md)
 - [Design decisions and limitations](doc/design-principles.md)

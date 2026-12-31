@@ -1,7 +1,8 @@
+use ai::{AiError, AiGateway, SyncInsightInput};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -12,6 +13,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::collections::HashMap;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+mod ai;
 mod inbox_bus;
 use inbox_bus::{InboxBus, InboxCommand, InboxQuery, Operation, Receipt};
 
@@ -20,6 +22,7 @@ struct AppState {
     db: PgPool,
     superadmin_token_hash: [u8; 32],
     agent_tokens: HashMap<String, Vec<u8>>,
+    ai_gateway: AiGateway,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -218,7 +221,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "branch-1=fieldwork-local-agent-1,branch-2=fieldwork-local-agent-2,branch-3=fieldwork-local-agent-3".into()
             }),
         )
-            .map_err(std::io::Error::other)?,
+        .map_err(std::io::Error::other)?,
+        ai_gateway: AiGateway::from_env()?,
     };
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -226,6 +230,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/auth/login", post(identity_login))
         .route("/api/v1/branches/status", get(list_branch_runtime_status))
         .route("/api/v1/agent/status", post(update_agent_runtime_status))
+        .route(
+            "/api/v1/ai/sync-insight",
+            post(generate_sync_insight).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/v1/agent/audit-events",
             post(receive_agent_security_events),
@@ -425,6 +433,25 @@ async fn receive_agent_security_events(
         .map_err(internal)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn generate_sync_insight(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SyncInsightInput>,
+) -> Result<Json<ai::SyncInsight>, (StatusCode, String)> {
+    let branch_id = require_agent_token(&state, &headers)?;
+    match state.ai_gateway.sync_insight(&branch_id, &input).await {
+        Ok(insight) => Ok(Json(insight)),
+        Err(AiError::RateLimited) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "AI assistance is rate-limited; try again shortly".into(),
+        )),
+        Err(AiError::Unavailable) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI assistance is temporarily unavailable".into(),
+        )),
+    }
 }
 
 async fn list_global_identities(
@@ -2037,6 +2064,7 @@ mod tests {
                 .expect("lazy pool"),
             superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
             agent_tokens: parse_agent_tokens("branch-1=secret-one").expect("valid credentials"),
+            ai_gateway: AiGateway::disabled(),
         };
         assert_eq!(
             validate_memberships(&state, &[])
@@ -2066,6 +2094,7 @@ mod tests {
                 .expect("lazy pool"),
             superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
             agent_tokens: parse_agent_tokens("branch-1=secret-one").expect("valid credentials"),
+            ai_gateway: AiGateway::disabled(),
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-fieldwork-agent-token", "secret-one".parse().unwrap());
@@ -2110,6 +2139,7 @@ mod tests {
             superadmin_token_hash: Sha256::digest(b"superadmin-secret").into(),
             agent_tokens: parse_agent_tokens("branch-1=secret-one,branch-2=secret-two")
                 .expect("valid credentials"),
+            ai_gateway: AiGateway::disabled(),
         };
         let mut headers = HeaderMap::new();
         headers.insert("x-fieldwork-agent-token", "secret-two".parse().unwrap());

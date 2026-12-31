@@ -3,6 +3,9 @@ services:
     environment:
       FIELDWORK_ENV: development
       FIELDWORK_AGENT_TOKENS: branch-1=fieldwork-load-agent
+      GROQ_API_KEY: ""
+      NVIDIA_API_KEY: ""
+      FREEAI_API_KEY: ""
     ports: !override
       - "127.0.0.1:${FIELDWORK_LOAD_CENTRAL_PORT:-18120}:8000"
 

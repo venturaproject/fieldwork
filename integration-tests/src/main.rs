@@ -1,5 +1,6 @@
-use reqwest::{Client, Method, StatusCode, header};
+use reqwest::{Client, Method, StatusCode, header, redirect::Policy};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{
     env,
     future::Future,
@@ -262,6 +263,266 @@ async fn login(client: &Client, config: &TestConfig) -> Result<String, String> {
         .ok_or_else(|| "agent login did not return a session cookie".into())
 }
 
+async fn verify_mcp_oauth_read_only(
+    config: &TestConfig,
+    cookie: &str,
+    expected_order_id: &str,
+) -> Result<(), String> {
+    let oauth_client = Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let base = &config.agent_url;
+    let metadata = oauth_client
+        .get(format!(
+            "{base}/.well-known/oauth-authorization-server/agent/branch-1"
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("MCP OAuth metadata request failed: {error}"))?;
+    if !metadata.status().is_success() {
+        return Err(format!("MCP OAuth metadata returned {}", metadata.status()));
+    }
+    let protected_resource = oauth_client
+        .get(format!(
+            "{base}/.well-known/oauth-protected-resource/agent/branch-1/api/mcp"
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("MCP protected-resource metadata request failed: {error}"))?;
+    if !protected_resource.status().is_success() {
+        return Err(format!(
+            "MCP protected-resource metadata returned {}",
+            protected_resource.status()
+        ));
+    }
+
+    let registration = oauth_client
+        .post(format!("{base}/api/oauth/register"))
+        .json(&json!({
+            "client_name": "Fieldwork integration MCP client",
+            "redirect_uris": ["http://127.0.0.1:39141/oauth/callback"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("MCP OAuth registration failed: {error}"))?;
+    if registration.status() != StatusCode::CREATED {
+        return Err(format!(
+            "MCP OAuth registration returned {}",
+            registration.status()
+        ));
+    }
+    let registered: Value = registration
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP registration response: {error}"))?;
+    let client_id = registered["client_id"]
+        .as_str()
+        .ok_or("MCP registration response has no client_id")?;
+
+    let verifier = "fieldwork-integration-verifier-0123456789-abcdefghijk";
+    use base64::Engine;
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let mut authorize_url = url::Url::parse(&format!("{base}/api/oauth/authorize"))
+        .map_err(|error| format!("invalid OAuth URL: {error}"))?;
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", "http://127.0.0.1:39141/oauth/callback")
+        .append_pair("response_type", "code")
+        .append_pair("scope", "work_orders:read")
+        .append_pair("state", "integration-state")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    let authorization = oauth_client
+        .get(authorize_url)
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .map_err(|error| format!("MCP authorization request failed: {error}"))?;
+    if !authorization.status().is_redirection() {
+        return Err(format!(
+            "MCP authorization returned {}",
+            authorization.status()
+        ));
+    }
+    let consent_location = authorization
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("MCP authorization did not redirect to consent")?;
+    let consent_url = url::Url::parse(&format!("{base}{consent_location}"))
+        .map_err(|error| format!("invalid MCP consent URL: {error}"))?;
+    let consent_query = consent_url
+        .query_pairs()
+        .into_owned()
+        .collect::<std::collections::HashMap<_, _>>();
+    let request_id = consent_query
+        .get("request_id")
+        .ok_or("consent URL has no request_id")?;
+    let csrf = consent_query.get("csrf").ok_or("consent URL has no csrf")?;
+    let details = oauth_client
+        .get(format!(
+            "{base}/api/oauth/authorize/details?request_id={request_id}&csrf={csrf}"
+        ))
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .map_err(|error| format!("MCP consent details failed: {error}"))?;
+    if !details.status().is_success() {
+        return Err(format!("MCP consent details returned {}", details.status()));
+    }
+    let decision = oauth_client
+        .post(format!("{base}/api/oauth/authorize/decision"))
+        .header(header::COOKIE, cookie)
+        .form(&[
+            ("request_id", request_id.as_str()),
+            ("csrf", csrf.as_str()),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .map_err(|error| format!("MCP consent submission failed: {error}"))?;
+    let callback = decision
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("MCP consent did not redirect to the callback")?;
+    let callback_url = url::Url::parse(callback)
+        .map_err(|error| format!("invalid OAuth callback URL: {error}"))?;
+    let callback_query = callback_url
+        .query_pairs()
+        .into_owned()
+        .collect::<std::collections::HashMap<_, _>>();
+    if callback_query.get("state").map(String::as_str) != Some("integration-state") {
+        return Err("MCP OAuth state did not round-trip".into());
+    }
+    let code = callback_query
+        .get("code")
+        .ok_or("MCP OAuth callback has no code")?;
+    let tokens = oauth_client
+        .post(format!("{base}/api/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id),
+            ("redirect_uri", "http://127.0.0.1:39141/oauth/callback"),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .map_err(|error| format!("MCP token exchange failed: {error}"))?;
+    if !tokens.status().is_success() {
+        return Err(format!("MCP token exchange returned {}", tokens.status()));
+    }
+    let token_response: Value = tokens
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP token response: {error}"))?;
+    let access_token = token_response["access_token"]
+        .as_str()
+        .ok_or("MCP token response has no access_token")?;
+    let refresh_token = token_response["refresh_token"]
+        .as_str()
+        .ok_or("MCP token response has no refresh_token")?;
+
+    let mcp_response = oauth_client
+        .post(format!("{base}/api/mcp"))
+        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .send()
+        .await
+        .map_err(|error| format!("authenticated MCP tools/list failed: {error}"))?;
+    if !mcp_response.status().is_success() {
+        return Err(format!(
+            "authenticated MCP request returned {}",
+            mcp_response.status()
+        ));
+    }
+    let tools: Value = mcp_response
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP tools/list response: {error}"))?;
+    let tool_names = tools
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .ok_or("MCP tools/list omitted tools")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    if tool_names != ["search_work_orders", "get_work_order", "sync_overview"] {
+        return Err(format!("MCP exposed unexpected tools: {tool_names:?}"));
+    }
+    let read_result = oauth_client
+        .post(format!("{base}/api/mcp"))
+        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .json(&json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"get_work_order","arguments":{"id":expected_order_id}}
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("MCP read tool failed: {error}"))?;
+    let result: Value = read_result
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP tool response: {error}"))?;
+    if !result.to_string().contains(expected_order_id) {
+        return Err("MCP read tool did not return the authorized branch work order".into());
+    }
+
+    let refreshed = oauth_client
+        .post(format!("{base}/api/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ])
+        .send()
+        .await
+        .map_err(|error| format!("MCP refresh failed: {error}"))?;
+    if !refreshed.status().is_success() {
+        return Err(format!("MCP refresh returned {}", refreshed.status()));
+    }
+    let refreshed_tokens: Value = refreshed
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP refresh response: {error}"))?;
+    let rotated_refresh = refreshed_tokens["refresh_token"]
+        .as_str()
+        .ok_or("MCP refresh response has no rotated refresh token")?;
+    let revoked = oauth_client
+        .post(format!("{base}/api/oauth/revoke"))
+        .form(&[("token", rotated_refresh)])
+        .send()
+        .await
+        .map_err(|error| format!("MCP revocation failed: {error}"))?;
+    if revoked.status() != StatusCode::NO_CONTENT {
+        return Err(format!("MCP revocation returned {}", revoked.status()));
+    }
+    let revoked_request = oauth_client
+        .post(format!("{base}/api/mcp"))
+        .header(
+            header::AUTHORIZATION,
+            format!(
+                "Bearer {}",
+                refreshed_tokens["access_token"]
+                    .as_str()
+                    .unwrap_or_default()
+            ),
+        )
+        .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+        .send()
+        .await
+        .map_err(|error| format!("revoked MCP token check failed: {error}"))?;
+    if revoked_request.status() != StatusCode::UNAUTHORIZED {
+        return Err("revocation did not invalidate the MCP access token".into());
+    }
+    Ok(())
+}
+
 async fn work_order(
     client: &Client,
     config: &TestConfig,
@@ -403,31 +664,21 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
         &["up", "--build", "-d", "postgres", "central", "toxiproxy"],
         true,
     )?;
-    wait_until("Toxiproxy admin API", Duration::from_secs(60), || async {
-        request(
-            client,
-            &format!("{}/proxies", config.proxy_admin_url),
-            Method::GET,
-            None,
-            None,
-            &[],
-        )
-        .await
-        .map(|_| true)
-    })
-    .await?;
-    request(
-        client,
-        &format!("{}/proxies", config.proxy_admin_url),
-        Method::POST,
-        Some(json!({
-            "name": "central",
-            "listen": "0.0.0.0:8666",
-            "upstream": "central:8000",
-            "enabled": true
-        })),
-        None,
-        &[],
+    wait_until(
+        "configured Toxiproxy central proxy",
+        Duration::from_secs(60),
+        || async {
+            request(
+                client,
+                &format!("{}/proxies/central", config.proxy_admin_url),
+                Method::GET,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .map(|(_, proxy, _)| proxy["name"] == "central")
+        },
     )
     .await?;
     request(
@@ -481,6 +732,10 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
     )
     .await?;
     println!("Central committed one operation; its response is blocked by Toxiproxy.");
+    verify_mcp_oauth_read_only(config, &cookie, &order_id).await?;
+    println!(
+        "PASS: MCP OAuth PKCE consent, read-only tools, refresh rotation, and revocation work per branch."
+    );
     if work_order(client, config, &cookie, &order_id)
         .await?
         .as_deref()
@@ -547,6 +802,22 @@ async fn run_scenario(config: &TestConfig, client: &Client) -> Result<(), String
     }
     println!(
         "PASS: agent restart preserved the outbox; retry confirmed exactly one central effect."
+    );
+
+    let ai_unavailable = client
+        .post(format!("{}/api/v1/ai/sync-insight", config.agent_url))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .map_err(|error| format!("optional AI guidance request failed: {error}"))?;
+    if ai_unavailable.status() != StatusCode::SERVICE_UNAVAILABLE {
+        return Err(format!(
+            "AI guidance without configured provider keys returned {}",
+            ai_unavailable.status()
+        ));
+    }
+    println!(
+        "PASS: optional AI guidance fails closed when provider keys are absent and does not block sync."
     );
 
     let agent_header = [("x-fieldwork-agent-token", config.agent_token.as_str())];

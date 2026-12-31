@@ -21,6 +21,12 @@ export type SyncDecision = {
   decided_at: string;
 };
 
+export type SyncInsight = {
+  summary: string;
+  provider: string;
+  model: string;
+};
+
 const endpoint = (branch: Branch, path: string) => `/agent/${branch.id}/api/v1${path}`;
 
 async function ensureOk(response: Response, fallback: string) {
@@ -76,6 +82,14 @@ export function recoveryHintKey(reason: string) {
 export async function syncBranch(branch: Branch): Promise<number> {
   const response = await ensureOk(await fetch(endpoint(branch, "/sync"), { method: "POST" }), "No se pudo solicitar la sincronización.");
   return response.json() as Promise<number>;
+}
+
+export async function generateSyncInsight(branch: Branch): Promise<SyncInsight> {
+  const response = await ensureOk(
+    await fetch(endpoint(branch, "/ai/sync-insight"), { method: "POST" }),
+    "No se pudo generar la orientación de IA.",
+  );
+  return response.json() as Promise<SyncInsight>;
 }
 
 export async function centralIsOnline(): Promise<boolean> {

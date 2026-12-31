@@ -57,9 +57,11 @@ export default function LoginPage({ branches }: { branches: Branch[] }) {
   const enterBranch = (selection: Awaited<ReturnType<typeof loginAcrossBranches>>[number]) => {
     window.localStorage.setItem("fieldwork.lastBranch", selection.branch.id);
     const next = params.get("next");
-    const target = next?.startsWith("/admin")
-      ? new URL(next, window.location.origin)
-      : new URL("/admin", window.location.origin);
+    const branchPath = `/agent/${encodeURIComponent(params.get("branch") ?? "")}/api/oauth/authorize`;
+    const safeNext = next?.startsWith("/admin")
+      || next?.startsWith("/oauth/consent")
+      || next?.startsWith(branchPath);
+    const target = safeNext ? new URL(next!, window.location.origin) : new URL("/admin", window.location.origin);
     target.searchParams.set("branch", selection.branch.id);
     navigate(`${target.pathname}${target.search}${target.hash}`, { replace: true });
   };

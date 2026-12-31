@@ -27,6 +27,36 @@ Returns the current session, or `401` if it is missing, expired, or revoked.
 
 Revokes the local session and removes the cookie.
 
+## Remote MCP (read-only)
+
+Each branch agent exposes an independent remote MCP resource at
+`/agent/{branch}/api/mcp` through the public reverse proxy. The OAuth issuer and
+discovery URLs use the same branch prefix. Clients should discover rather than
+hard-code OAuth endpoints:
+
+- `/.well-known/oauth-authorization-server/agent/{branch}`
+- `/.well-known/oauth-protected-resource/agent/{branch}/api/mcp`
+- `/api/oauth/register`
+- `/api/oauth/authorize`, `/api/oauth/authorize/details`, and
+  `/api/oauth/authorize/decision`
+- `/api/oauth/token` and `/api/oauth/revoke`
+- `/api/mcp` (JSON POST; GET returns `405`)
+
+OAuth uses public dynamic registration and Authorization Code with PKCE (`S256`)
+only. Redirect URIs must use HTTPS or loopback HTTP; client secrets are not
+issued. Authorization requires an existing branch session and `work_orders:read`,
+then presents explicit consent in the Fieldwork frontend. Access and refresh
+tokens are opaque, stored as SHA-256 digests, branch-local, and user-bound.
+Access tokens expire after 15 minutes; refresh tokens rotate and revocation
+invalidates the client's tokens for that user. The agent rechecks the user's
+current local permission for every MCP request.
+
+The only tools are `search_work_orders`, `get_work_order`, and `sync_overview`.
+They cannot create, retry, sync, or otherwise mutate data. Returned work-order
+descriptions are exposed to the authorized MCP client; raw synchronization error
+text is reduced to fixed categories. Treat external client prompts and results
+as untrusted.
+
 ### `GET /api/v1/auth/cache-status`
 
 Requires a local branch session. Returns the last successful identity-cache

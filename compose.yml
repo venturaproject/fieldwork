@@ -26,6 +26,14 @@ services:
       DATABASE_URL: postgres://fieldwork:fieldwork_local@postgres:5432/fieldwork
       CENTRAL_SUPERADMIN_TOKEN: ${FIELDWORK_CENTRAL_SUPERADMIN_TOKEN:-fieldwork-local-central-superadmin}
       FIELDWORK_AGENT_TOKENS: ${FIELDWORK_AGENT_TOKENS:-branch-1=${FIELDWORK_AGENT_TOKEN_BRANCH_1:-fieldwork-local-agent-1},branch-2=${FIELDWORK_AGENT_TOKEN_BRANCH_2:-fieldwork-local-agent-2},branch-3=${FIELDWORK_AGENT_TOKEN_BRANCH_3:-fieldwork-local-agent-3}}
+      AI_PROVIDER_ORDER: ${AI_PROVIDER_ORDER:-groq,nvidia,freeai}
+      AI_COMPATIBLE_PROVIDERS_JSON: ${AI_COMPATIBLE_PROVIDERS_JSON:-[]}
+      AI_GROQ_MODEL: ${AI_GROQ_MODEL:-qwen/qwen3.8-27b}
+      AI_NVIDIA_MODEL: ${AI_NVIDIA_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      AI_FREEAI_MODEL: ${AI_FREEAI_MODEL:-auto}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      FREEAI_API_KEY: ${FREEAI_API_KEY:-${FREE_IAM_API_KEY:-}}
       RUST_LOG: central=info,tower_http=info
     depends_on:
       postgres:
@@ -48,6 +56,7 @@ services:
       BRANCH_NAME: Madrid · Centro
       BRANCH_CITY: Madrid
       BRANCH_CODE: MAD
+      MCP_PUBLIC_URL: ${FIELDWORK_MCP_PUBLIC_URL_BRANCH_1:-http://localhost:8086/agent/branch-1}
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
       FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
@@ -74,6 +83,7 @@ services:
       BRANCH_NAME: Valencia · Norte
       BRANCH_CITY: Valencia
       BRANCH_CODE: VLC
+      MCP_PUBLIC_URL: ${FIELDWORK_MCP_PUBLIC_URL_BRANCH_2:-http://localhost:8086/agent/branch-2}
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
       FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
@@ -100,6 +110,7 @@ services:
       BRANCH_NAME: Bilbao · Taller
       BRANCH_CITY: Bilbao
       BRANCH_CODE: BIO
+      MCP_PUBLIC_URL: ${FIELDWORK_MCP_PUBLIC_URL_BRANCH_3:-http://localhost:8086/agent/branch-3}
       SQLITE_PATH: /data/branch.db
       CENTRAL_URL: http://central:8000
       FIELDWORK_OFFLINE_SESSION_TTL_SECONDS: ${FIELDWORK_OFFLINE_SESSION_TTL_SECONDS:-28800}
@@ -148,8 +159,12 @@ services:
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.12.0
-    command: ["-host=0.0.0.0"]
-    ports: ["8474:8474"]
+    command:
+      - "-host=0.0.0.0"
+      - "-config=/config/toxiproxy.json"
+    volumes:
+      - ./infrastructure/toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    ports: ["127.0.0.1:8474:8474"]
     profiles: ["faults"]
 
 volumes:

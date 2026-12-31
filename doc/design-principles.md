@@ -35,11 +35,15 @@ environment-specific and do not yet cover multi-agent reconnect storms.
 
 ## Planned evolution
 
-1. Replace the shared central admin token with scoped, auditable admin identity.
+1. Close the production security gaps in the OWASP ASVS-based
+   [security audit plan](security.md), including login abuse controls, managed
+   secrets, TLS, and audit retention/alerting.
 2. Measure and control simultaneous branch reconnection with backoff and jitter.
 3. Add catalog/quota management UI and inventory concurrency tests.
-4. Extract further domain/use-case boundaries where behavior justifies it.
-5. Instrument OpenTelemetry and Jaeger.
+4. Evaluate optional AI guidance quality, provider data terms, and fallback
+   behavior using a non-sensitive test corpus.
+5. Extract further domain/use-case boundaries where behavior justifies it.
+6. Instrument OpenTelemetry and Jaeger.
 
 Do not introduce Kafka, Kubernetes, event sourcing, or expand CQRS beyond the
 sync boundary without a demonstrated need.

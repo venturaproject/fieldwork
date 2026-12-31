@@ -8,6 +8,8 @@ import SettingsPage from "@/features/settings/pages/settings-page";
 import AccessControlPage from "@/features/access-control/pages/access-control-page";
 import GlobalIdentitiesPage from "@/features/access-control/pages/global-identities-page";
 import InventoryPage from "@/features/inventory/pages/inventory-page";
+import McpPage from "@/features/mcp/pages/mcp-page";
+import McpConsentPage from "@/features/mcp/pages/mcp-consent-page";
 import { useLanguage } from "@/i18n/language";
 import { Button } from "@/shared/ui/button";
 import { useEnabledBranches } from "@/app/hooks/use-enabled-branches";
@@ -85,11 +87,13 @@ function GlobalIdentitiesRoute() {
 export function AppRoutes() {
   return <Routes>
     <Route path="/login" element={<LoginRoute />} />
+    <Route path="/oauth/consent" element={<McpConsentPage />} />
     <Route path="/admin" element={<SessionGate />}>
       <Route index element={<DashboardRoute />} />
       <Route path="work-orders" element={<WorkOrdersRoute />} />
       <Route path="inventory" element={<InventoryRoute />} />
       <Route path="sync" element={<SyncRoute />} />
+      <Route path="mcp" element={<McpPageRoute />} />
       <Route path="profile" element={<SettingsRoute />} />
       <Route path="account" element={<SettingsRoute />} />
       <Route path="settings" element={<SettingsRoute />} />
@@ -106,4 +110,13 @@ export function AppRoutes() {
     <Route path="/" element={<Navigate to="/admin" replace />} />
     <Route path="*" element={<Navigate to="/admin" replace />} />
   </Routes>;
+}
+
+function McpPageRoute() {
+  const { branch, session } = useAdminContext();
+  const { t } = useLanguage();
+  if (!session.permissions.includes("work_orders:read")) {
+    return <main className="mx-auto max-w-xl py-16 text-center"><h1 className="text-xl font-semibold">{t("mcpUnavailable")}</h1></main>;
+  }
+  return <McpPage branch={branch} />;
 }

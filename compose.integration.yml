@@ -1,5 +1,9 @@
 services:
   central:
+    environment:
+      GROQ_API_KEY: ""
+      NVIDIA_API_KEY: ""
+      FREEAI_API_KEY: ""
     ports: !override
       - "127.0.0.1:${FIELDWORK_TEST_CENTRAL_PORT:-18000}:8000"
     volumes:

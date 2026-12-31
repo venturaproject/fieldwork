@@ -30,9 +30,10 @@ framework, broker, event store, or full application-wide CQRS rewrite.
 
 Local sessions have an absolute offline lifetime configured with
 `FIELDWORK_OFFLINE_SESSION_TTL_SECONDS` (60–28800, default 28800). Production
-requires an explicit 32-character-minimum central admin secret, stores its hash
-centrally, and issues `Secure` cookies. The admin proxy still relies on a shared
-secret and is not a replacement for scoped administrator identities.
+central requires a 32-character-minimum `CENTRAL_SUPERADMIN_TOKEN`, stores its
+hash, and issues `Secure` cookies. Agents use their own branch-scoped central
+credential when proxying authorized administration; they never receive the
+superadmin secret.
 
 The current contracts exchange JSON over HTTP. The central service uses
 `received_operations` as the durable inbox for the synchronization protocol.
@@ -75,9 +76,11 @@ freshness threshold.
 Central stores identity sign-in and membership-administration events in
 `identity_audit_events`. Branch administrators can access the global identity
 management UI through an agent; each agent verifies its local
-`identities:manage` permission before proxying with the central admin
-credential. Membership roles are checked against the role names last reported
-by the target branch agent. Branch agents durably queue successful and failed
+`identities:manage` permission before proxying with the scoped agent credential.
+Membership changes are restricted to the authenticated branch; global
+cross-branch identity operations require the central superadmin credential.
+Membership roles are checked against the role names last reported by the target
+branch agent. Branch agents durably queue successful and failed
 local session sign-ins while offline and forward those events to central with
 stable event IDs after connectivity returns.
 
@@ -112,7 +115,8 @@ FIFO re-sequencing, and exactly one application per operation.
 
 ## Inventory and offline consumption
 
-Central inventory administration is protected by the central admin token.
+Central inventory administration is protected by the central-only superadmin
+token.
 Catalog items are generic (name and unit), quotas are non-negative integer
 values per branch, and consumption quantities are positive integers. The branch
 agent fetches only active catalog entries with a quota for its authenticated
@@ -132,6 +136,32 @@ happened.
 The isolated Compose integration test exercises a local inventory snapshot,
 blocked agent-to-central traffic, consumption across an agent restart, a central
 quota reduction, and the final over-quota confirmation.
+
+## Optional AI sync guidance
+
+The branch agent queries at most the 200 most recent local work-order statuses
+and raw sync errors. Before any external request, it discards descriptions and
+IDs, maps errors to fixed categories, and converts all counts into coarse bands.
+Central accepts only this strict enum-only DTO, derives branch scope from the
+agent token, and sends the bands—not source rows—to the configured provider.
+The response is a short advisory summary with provider/model metadata. It is not
+stored as operational state and cannot trigger retries or mutate a work order.
+
+Central currently uses OpenAI-compatible chat-completions endpoints for Groq,
+NVIDIA NIM, and Free.ai. Provider order/model are configurable; independent
+circuit breakers, a 30-second per-branch cooldown, bounded concurrency, and
+request timeouts limit availability and cost impact. Free/developer/trial access
+and quotas depend on provider account; Free.ai can consume a paid token balance.
+OpenAI GPT models can use the current chat-completions shape with an adapter
+entry. Custom endpoints can be configured declaratively with
+`AI_COMPATIBLE_PROVIDERS_JSON` (`name`, `base_url`, `model`, `api_key`) and
+activated/ordered through `AI_PROVIDER_ORDER`; central appends
+`/chat/completions` when absent and requires HTTPS in production. Direct
+Anthropic Claude support needs a Messages-API adapter and response normalization,
+or a compatible gateway. Any additional provider requires a
+review of price, retention, processing location, and data policy. This is data
+minimization and de-identification, not a formal anonymity guarantee; provider
+terms must be reviewed before production data is used.
 
 Run the black-box workflows with `make test-sync-response-loss`. The runner is
 Rust so orchestration and HTTP assertions use the backend's language; it invokes

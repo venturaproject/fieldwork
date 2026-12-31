@@ -27,6 +27,19 @@ binary per branch. Agents do not communicate with one another. The normal demo
 connects agents directly to central. The isolated integration Compose override
 routes branch 1 through Toxiproxy for response-loss and offline-inventory tests.
 
+Optional sync guidance follows a separate, read-only path:
+
+```text
+Browser → branch agent (session + permission check; coarsen local metrics)
+        → central AI gateway (branch credential; cooldown/circuit breaker)
+        → configured inference provider
+```
+
+Only count bands and fixed error-category bands reach the provider. The response
+is advisory, is not persisted as operational state, and cannot invoke tools or
+change work orders. The provider path is not a dependency of normal offline or
+synchronization workflows.
+
 ## Data ownership
 
 The central service owns the generic inventory catalog, branch quotas, accepted

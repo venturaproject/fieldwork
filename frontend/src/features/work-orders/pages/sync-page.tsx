@@ -1,11 +1,11 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
-import { Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, RefreshCw } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, Cloud, CloudOff, RefreshCw, Sparkles } from "lucide-react";
 import { MetricStatCard } from "@/shared/components/metric-stat-card";
 import { Button } from "@/shared/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/shared/ui/card";
-import { recoveryHintKey, retryWorkOrder, syncBranch } from "@/features/work-orders/api";
+import { generateSyncInsight, recoveryHintKey, retryWorkOrder, syncBranch } from "@/features/work-orders/api";
 import { useLanguage } from "@/i18n/language";
 import type { Branch } from "@/domain/branch";
 import { useCentralHealth, useWorkOrders, workOrdersKey } from "@/features/work-orders/hooks/use-work-orders";
@@ -34,6 +34,10 @@ export default function SyncPage({ branch }: { branch: Branch }) {
       await queryClient.invalidateQueries({ queryKey: workOrdersKey(branch.id) });
     },
     onError: () => toast.error(t("workOrderRetryFailed")),
+  });
+  const insight = useMutation({
+    mutationFn: () => generateSyncInsight(branch),
+    onError: () => toast.error(t("syncInsightFailed")),
   });
   const pending = orders.data?.filter((item) => item.sync_status === "pending" || item.sync_status === "sending").length ?? 0;
   const confirmed = orders.data?.filter((item) => item.sync_status === "confirmed").length ?? 0;
@@ -75,6 +79,35 @@ export default function SyncPage({ branch }: { branch: Branch }) {
       </div>
 
       <DevelopmentFaultControls />
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Sparkles className="size-4" />{t("syncInsightTitle")}
+          </CardTitle>
+          <CardDescription>{t("syncInsightHint")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <Button
+            variant="outline"
+            onClick={() => insight.mutate()}
+            disabled={insight.isPending}
+          >
+            <Sparkles className={`mr-2 size-4 ${insight.isPending ? "animate-pulse" : ""}`} />
+            {insight.isPending ? t("syncInsightLoading") : t("syncInsightButton")}
+          </Button>
+          {insight.isError && <p role="alert" className="text-sm text-destructive">{t("syncInsightFailed")}</p>}
+          {insight.data && (
+            <div className="rounded-md border bg-muted/30 p-3">
+              <p className="whitespace-pre-wrap text-sm">{insight.data.summary}</p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                {t("syncInsightModel")}: {insight.data.provider} · {insight.data.model}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">{t("syncInsightReview")}</p>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>
